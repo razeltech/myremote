@@ -1,0 +1,15 @@
+{
+  "name": "myremote-signaling-worker",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Free-tier serverless PeerJS-compatible WebSocket signaling worker for MyRemote (Cloudflare Workers + Durable Objects).",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "test": "node --test test/protocol.test.mjs"
+  },
+  "devDependencies": {
+    "wrangler": "^3.100.0"
+  }
+}

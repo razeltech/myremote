@@ -66,6 +66,7 @@ The screenshots above are rendered by `tests/MyRemote.Tests/UiPreviewTests.cs` f
 - [Architecture](ARCHITECTURE.md)
 - [Security model](SECURITY.md)
 - [Networking: how PCs find and reach each other](NETWORKING.md)
+- [Free serverless signaling setup & capacity guide](signaling/README.md)
 - [Installation](INSTALLATION.md)
 - [Troubleshooting](TROUBLESHOOTING.md)
 - [Test report](TEST_REPORT.md)

@@ -2,7 +2,7 @@
 const $ = (s, root = document) => root.querySelector(s);
 const $$ = (s, root = document) => [...root.querySelectorAll(s)];
 
-/* ───────── Theme: MyRemote DarkTheme.xaml (default) / LightTheme.xaml ───────── */
+/* ───────── Theme: MyRemote DarkTheme.xaml (default) / LightTheme.xaml + matching screenshots ───────── */
 const themeToggle = $("[data-theme-toggle]");
 const themeMeta = $('meta[name="theme-color"]');
 
@@ -10,6 +10,12 @@ function applyTheme(theme) {
   document.documentElement.setAttribute("data-theme", theme);
   if (themeToggle) themeToggle.textContent = theme === "dark" ? "Light" : "Dark";
   if (themeMeta) themeMeta.setAttribute("content", theme === "dark" ? "#0F1115" : "#F4F6F9");
+  for (const img of $$("[data-src-dark][data-src-light]")) {
+    const targetSrc = theme === "light" ? img.dataset.srcLight : img.dataset.srcDark;
+    if (targetSrc && img.getAttribute("src") !== targetSrc) {
+      img.setAttribute("src", targetSrc);
+    }
+  }
   try { localStorage.setItem("myremote-theme", theme); } catch { /* no storage */ }
 }
 
@@ -210,15 +216,15 @@ function draw(n, t) {
   flag("declined", n === 2 && declined);
   let link = n >= 2 && n <= 5 ? "on" : null, dash = "100 0";
   let typed = "", label = "Enter the other PC’s Device ID", note = "\u00a0";
-  let panel = "Connected", view = "Dad’s PC", landed = n > 4, fixed = n > 4;
+  let panel = "Connected", view = "Client’s PC", landed = n > 4, fixed = n > 4;
   parcel.style.opacity = 0;
 
   if (n === 1) {
     typed = ID.slice(0, Math.round(span(t, .1, .8) * ID.length));
   } else if (n === 2) {
     typed = ID;
-    label = declined ? "Dad’s PC did not accept" : "Waiting for Dad’s PC to accept…";
-    note = declined ? "Nothing was shared. Scroll on to ask again." : "Dad sees your request now.";
+    label = declined ? "Client’s PC did not accept" : "Waiting for client’s PC to accept…";
+    note = declined ? "Nothing was shared. Scroll on to ask again." : "They see your request now.";
     dash = `${ease(span(t, 0, .35)) * 100} 100`;
     if (declined) link = null;
   } else if (n === 3) {
@@ -243,12 +249,12 @@ function draw(n, t) {
       panel = `Connection lost. You can continue for ${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}`;
     } else if (t >= .7) {
       panel = "Connected again";
-      view = "Dad’s PC, connected again";
+      view = "Client’s PC, connected again";
     }
   } else if (n === 6) {
     label = "Session ended";
     typed = "";
-    note = "Dad ended the session.";
+    note = "Client ended the session.";
   }
 
   if (link) scene.dataset.link = link; else delete scene.dataset.link;

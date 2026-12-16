@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.1.1] - 2026-12-16 — Floating host bar, chat toast, update check, and permission request fix
+Works with `1.0.0` and `1.1.0` on the other PC.
+
+### Host session & notifications
+- **Floating control bar when minimized:** Minimizing the host session panel during an active or waiting session now switches to a compact, draggable, always-on-top bar showing connection status, timer, quick **Controls** dropdown, **Mic** toggle, **Restore**, and **End** buttons. The remote helper cannot click, toggle, or drag this bar.
+- **Incoming chat popup notification:** When a chat message arrives while the host session panel is minimized/inactive (or while the viewer chat drawer is closed/inactive), a non-focus-stealing toast pops up at bottom-right; clicking it opens and focuses the chat.
+- **Auto-detect update notification:** On startup (and via **Check for updates** in About), MyRemote checks GitHub Releases asynchronously and shows a dismissible update banner with **Download** and **Release notes** links when a newer version is available.
+
+### Fixed
+- **Repeated permission requests getting stuck or dropped:** Sequential or fast permission requests (for example asking for Control and then File transfer, or asking again after a prompt) no longer leave the viewer stuck in *"waiting for the remote user"* or block other permissions behind a single global 10 s timer. Cooldowns are now tracked per permission, concurrent requests merge into the open host prompt, and answering directly via a permission tile clears the pending prompt.
+
 ## [1.1.0] - 2026-12-16 — Smoother, more reliable, both directions
 Works with 1.0.0 on the other PC. The new features need 1.1.0 on both.
 

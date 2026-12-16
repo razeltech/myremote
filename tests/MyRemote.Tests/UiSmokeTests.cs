@@ -8,6 +8,8 @@ namespace MyRemote.Tests;
 /// <summary>Builds the real WPF windows (no network) so construction-time crashes are caught before release.</summary>
 public class UiSmokeTests
 {
+    private static readonly object AppInitLock = new();
+
     internal static Exception? RunStaPublic(Action action) => RunSta(action);
 
     private static Exception? RunSta(Action action)
@@ -17,15 +19,18 @@ public class UiSmokeTests
         {
             try
             {
-                if (Application.Current is null)
+                lock (AppInitLock)
                 {
-                    var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
-                    foreach (var name in new[] { "Themes/DarkTheme.xaml", "Themes/SharedStyles.xaml" })
+                    if (Application.Current is null)
                     {
-                        app.Resources.MergedDictionaries.Add(new ResourceDictionary
+                        var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+                        foreach (var name in new[] { "Themes/DarkTheme.xaml", "Themes/SharedStyles.xaml" })
                         {
-                            Source = new Uri($"pack://application:,,,/MyRemote;component/{name}", UriKind.Absolute)
-                        });
+                            app.Resources.MergedDictionaries.Add(new ResourceDictionary
+                            {
+                                Source = new Uri($"pack://application:,,,/MyRemote;component/{name}", UriKind.Absolute)
+                            });
+                        }
                     }
                 }
                 action();

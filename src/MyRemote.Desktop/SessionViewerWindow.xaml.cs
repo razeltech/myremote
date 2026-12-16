@@ -247,6 +247,7 @@ public partial class SessionViewerWindow : Window
 
     private void AskForControl()
     {
+        if (_controlRequestPending) return;
         _controlRequestPending = true;
         AskControlBtn.IsEnabled = false;
         ControlPausedText.Text = "Asked for control — waiting for the remote user…";
@@ -257,6 +258,7 @@ public partial class SessionViewerWindow : Window
     private void AskFor(SessionPermissions wanted)
     {
         if (wanted.HasFlag(SessionPermissions.MouseInput)) { AskForControl(); return; }
+        if (_askPending.HasFlag(wanted)) return;
         _askPending |= wanted;
         _ = _transport.SendTokenJsonAsync(WireMessageType.PermissionRequest, wanted);
     }
@@ -385,6 +387,17 @@ public partial class SessionViewerWindow : Window
         {
             ChatMessagesList.Items.Add($"[{chat.SentAtUtc.ToLocalTime():HH:mm}] {chat.SenderName}: {chat.Message}");
             while (ChatMessagesList.Items.Count > 200) ChatMessagesList.Items.RemoveAt(0);
+            if (ChatMessagesList.Items.Count > 0) ChatMessagesList.ScrollIntoView(ChatMessagesList.Items[^1]);
+            if ((!_isChatOpen || WindowState == WindowState.Minimized || !IsActive) && IsLoaded && Left > -2000)
+            {
+                ChatToastWindow.ShowMessage(chat.SenderName, chat.Message, () =>
+                {
+                    if (!_isChatOpen) ToggleChat_Click(this, new RoutedEventArgs());
+                    if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
+                    Activate();
+                    ChatInputBox.Focus();
+                });
+            }
         });
     }
 

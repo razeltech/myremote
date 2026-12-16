@@ -63,7 +63,7 @@ public sealed class RemoteSessionCoordinator : IDisposable
     private int _controlPromptOpen;
     private int _networkChangeStamp;
     private DateTime _lastBlockNoticeUtc = DateTime.MinValue;
-    private DateTime _lastControlRequestUtc = DateTime.MinValue;
+    private readonly Dictionary<SessionPermissions, DateTime> _lastRequestByPerm = [];
     private ClipboardMonitor? _clipboardMonitor;
     private AppSettings _settings = new();
     private int _listenPort;
@@ -455,6 +455,7 @@ public sealed class RemoteSessionCoordinator : IDisposable
         };
         panel.EndRequested += () => _ = DisconnectAsync("Ended by the user of the remote PC");
         panel.RequestAnswered += (wanted, allow) => _ = AnswerPermissionRequestAsync(wanted, allow);
+        panel.PendingRequestCleared += () => Interlocked.Exchange(ref _controlPromptOpen, 0);
         panel.Closed += (_, _) =>
         {
             Interlocked.Exchange(ref _controlPromptOpen, 0);
@@ -468,9 +469,7 @@ public sealed class RemoteSessionCoordinator : IDisposable
     public void ShowHostPanel()
     {
         if (_hostPanel is not { } panel) return;
-        panel.Show();
-        if (panel.WindowState == WindowState.Minimized) panel.WindowState = WindowState.Normal;
-        panel.Activate();
+        panel.RestoreFullPanel(activate: true);
     }
 
     private async void OnSessionChanged(object? sender, RemoteSession? session)
@@ -836,30 +835,68 @@ public sealed class RemoteSessionCoordinator : IDisposable
     public bool CanRestoreInput =>
         _sessionManager.CurrentSession is { IsHost: true } s && (s.GrantedPermissions & SessionPermissions.MouseInput) == 0;
 
-    /// <summary>Technician asks for more permissions. One prompt at a time, at most every 10 s (no spam).</summary>
+    /// <summary>Technician asks for more permissions. Per-permission 10 s cooldown, never leaves viewer stuck waiting.</summary>
     private void OnPermissionsRequested(IPeerTransport transport, SessionPermissions wanted)
     {
         var session = _sessionManager.CurrentSession;
         if (session is not { IsHost: true }) return;
         wanted &= ~session.GrantedPermissions;
-        if (wanted == SessionPermissions.None) return;
-        if (DateTime.UtcNow - _lastControlRequestUtc < TimeSpan.FromSeconds(10)) return;
-        if (Interlocked.Exchange(ref _controlPromptOpen, 1) == 1) return;
-        _lastControlRequestUtc = DateTime.UtcNow;
-        _logger.LogInformation("{DeviceId} asks for {Permissions}", session.RemoteDeviceId, wanted);
+        if (wanted == SessionPermissions.None)
+        {
+            _ = TransportFor(session).SendTokenJsonAsync(WireMessageType.PermissionUpdate, session.GrantedPermissions);
+            return;
+        }
+
+        var now = DateTime.UtcNow;
+        var allowedNow = SessionPermissions.None;
+        lock (_lastRequestByPerm)
+        {
+            foreach (var flag in new[]
+            {
+                SessionPermissions.MouseInput,
+                SessionPermissions.KeyboardInput,
+                SessionPermissions.ClipboardShare,
+                SessionPermissions.FileTransfer,
+                SessionPermissions.VoiceChat,
+                SessionPermissions.SessionChat
+            })
+            {
+                if (!wanted.HasFlag(flag)) continue;
+                if (!_lastRequestByPerm.TryGetValue(flag, out var prev) || now - prev >= TimeSpan.FromSeconds(10))
+                {
+                    allowedNow |= flag;
+                    _lastRequestByPerm[flag] = now;
+                }
+            }
+        }
+
+        if (allowedNow == SessionPermissions.None)
+        {
+            _ = TransportFor(session).SendTokenJsonAsync(WireMessageType.PermissionUpdate, session.GrantedPermissions);
+            return;
+        }
+
+        _logger.LogInformation("{DeviceId} asks for {Permissions}", session.RemoteDeviceId, allowedNow);
+
+        if (_hostPanel is { } panel)
+        {
+            Interlocked.Exchange(ref _controlPromptOpen, 1);
+            Application.Current?.Dispatcher.BeginInvoke(() => panel.ShowPermissionRequest(allowedNow)); // answered via panel.RequestAnswered
+            return;
+        }
+
+        if (Interlocked.Exchange(ref _controlPromptOpen, 1) == 1)
+        {
+            _ = TransportFor(session).SendTokenJsonAsync(WireMessageType.PermissionUpdate, session.GrantedPermissions);
+            return;
+        }
 
         Application.Current?.Dispatcher.BeginInvoke(async () =>
         {
-            if (_hostPanel is { } panel)
-            {
-                panel.ShowPermissionRequest(wanted); // answered via panel.RequestAnswered
-                return;
-            }
-
             bool allow = Dialogs.MrDialog.Confirm("Allow more access?",
-                $"{session.RemoteDisplayName} ({session.RemoteDeviceId}) asks for: {HostSessionWindow.Describe(wanted)}.",
+                $"{session.RemoteDisplayName} ({session.RemoteDeviceId}) asks for: {HostSessionWindow.Describe(allowedNow)}.",
                 yes: "Allow", no: "Deny", topmost: true);
-            await AnswerPermissionRequestAsync(wanted, allow);
+            await AnswerPermissionRequestAsync(allowedNow, allow);
         });
     }
 
@@ -871,6 +908,13 @@ public sealed class RemoteSessionCoordinator : IDisposable
             if (current is not { IsHost: true }) return;
             if (allow)
             {
+                lock (_lastRequestByPerm)
+                {
+                    foreach (var flag in Enum.GetValues<SessionPermissions>())
+                    {
+                        if (flag != SessionPermissions.None && wanted.HasFlag(flag)) _lastRequestByPerm.Remove(flag);
+                    }
+                }
                 await SetHostPermissionsAsync(current.GrantedPermissions | wanted).ConfigureAwait(false);
             }
             else

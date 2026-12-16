@@ -253,6 +253,28 @@
 
         <!-- ═════════════ Banners ═════════════ -->
         <StackPanel Grid.Row="1" Margin="24,14,24,0">
+            <!-- Newer MyRemote release available -->
+            <Border Visibility="{Binding IsUpdateAvailable, Converter={StaticResource BoolToVis}}"
+                    Background="{DynamicResource BgCardBrush}" BorderBrush="{DynamicResource AccentPrimaryBrush}" BorderThickness="1"
+                    CornerRadius="10" Padding="16,12" Margin="0,0,0,10">
+                <DockPanel>
+                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="12,0,0,0">
+                        <Button Content="Download" Command="{Binding DownloadUpdateCommand}"
+                                Style="{StaticResource PrimaryButtonStyle}" Margin="0,0,8,0" />
+                        <Button Content="Release notes" Command="{Binding OpenUpdateReleaseCommand}"
+                                Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,8,0" />
+                        <Button Style="{StaticResource ToolbarIconButton}" Content="&#xE711;" ToolTip="Dismiss"
+                                Width="30" Height="30" FontSize="11" Command="{Binding DismissUpdateCommand}" />
+                    </StackPanel>
+                    <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xE896;" FontSize="18" Foreground="{DynamicResource AccentPrimaryBrush}"
+                               DockPanel.Dock="Left" VerticalAlignment="Center" Margin="0,0,14,0" />
+                    <StackPanel>
+                        <TextBlock Text="{Binding UpdateBannerTitle}" FontWeight="SemiBold" FontSize="13" />
+                        <TextBlock Text="{Binding UpdateBannerSubtitle}" TextWrapping="Wrap" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" />
+                    </StackPanel>
+                </DockPanel>
+            </Border>
+
             <!-- Windows Firewall blocks incoming connections -->
             <Border Visibility="{Binding IsFirewallBlocked, Converter={StaticResource BoolToVis}}"
                     Background="{DynamicResource BgCardBrush}" BorderBrush="{DynamicResource AccentWarningBrush}" BorderThickness="1"
@@ -642,6 +664,11 @@
                             </TextBlock>
                             <TextBlock Text="Logs folder" FontSize="12" Foreground="{DynamicResource TextMutedBrush}" Margin="0,18,0,2" />
                             <TextBlock Text="{Binding LogDirectory}" FontFamily="Consolas" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" />
+                            <StackPanel Orientation="Horizontal" Margin="0,18,0,0">
+                                <Button Content="Check for updates" Command="{Binding CheckUpdatesCommand}" Style="{StaticResource SecondaryButtonStyle}" />
+                                <TextBlock Text="{Binding UpdateCheckStatus}" VerticalAlignment="Center" Margin="12,0,0,0"
+                                           FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" />
+                            </StackPanel>
                         </StackPanel>
                     </Border>
                 </StackPanel>

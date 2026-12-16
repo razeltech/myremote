@@ -33,6 +33,10 @@ public partial class HostSessionWindow : Window
     private DateTime? _waitingUntilUtc; // connection lost; the same PC may continue until then
     private bool _suppressTileEvents;
     private SessionPermissions _pendingRequest;
+    private HostFloatingBarWindow? _floatingBar;
+    private bool _protectSystemTools = true;
+    private bool _isMicOn;
+    private bool _hasUnreadChat;
 
     public HostSessionWindow(SessionRequest request, AppSettings settings, TimeSpan timeout)
     {
@@ -68,6 +72,13 @@ public partial class HostSessionWindow : Window
 
         _timer.Tick += (_, _) => Tick();
         _timer.Start();
+        StateChanged += (_, _) => OnHostWindowStateChanged();
+        Activated += (_, _) =>
+        {
+            _hasUnreadChat = false;
+            _floatingBar?.SetUnreadChat(false);
+            ChatToastWindow.DismissActive();
+        };
         Tick();
     }
 
@@ -84,6 +95,8 @@ public partial class HostSessionWindow : Window
     public event Action? EndRequested;
     /// <summary>Answer to a technician's permission request (true = allowed).</summary>
     public event Action<SessionPermissions, bool>? RequestAnswered;
+    /// <summary>Raised when a pending permission request was cleared outside Allow/Deny (e.g. via tile or disconnect).</summary>
+    public event Action? PendingRequestCleared;
 
     public bool WasExpired { get; private set; }
 
@@ -146,6 +159,7 @@ public partial class HostSessionWindow : Window
         Top = Math.Max(area.Top, area.Bottom - ActualHeight - 12);
         _connected = true;
         _connectedAtUtc = DateTime.UtcNow;
+        _protectSystemTools = ProtectTile.IsChecked == true;
         SessionButtons.Visibility = Visibility.Visible;
         StatusDot.Fill = (Brush)FindResource("AccentSuccessBrush");
         Title = $"MyRemote — {_remoteName} is connected";
@@ -167,6 +181,13 @@ public partial class HostSessionWindow : Window
         ChatBox.IsEnabled = chat;
         SendButton.IsEnabled = chat;
         MicButton.IsEnabled = permissions.HasFlag(SessionPermissions.VoiceChat);
+        if (!MicButton.IsEnabled)
+        {
+            _isMicOn = false;
+            MicText.Text = "Mic off";
+            MicButton.Tag = null;
+        }
+        _floatingBar?.UpdatePermissions(permissions, _protectSystemTools, _isMicOn, _connected);
     }
 
     /// <summary>The connection was lost. Says so, and that the same person may come back, until the time is over or the user ends it.</summary>
@@ -175,9 +196,12 @@ public partial class HostSessionWindow : Window
         if (_ended) return;
         _waitingUntilUtc = untilUtc;
         _connected = false;
+        _isMicOn = false;
+        _pendingRequest = SessionPermissions.None;
         StatusDot.Fill = (Brush)FindResource("AccentWarningBrush");
         Title = $"MyRemote — waiting for {_remoteName}";
         RequestBar.Visibility = Visibility.Collapsed;
+        PendingRequestCleared?.Invoke();
         MicText.Text = "Mic off";
         MicButton.Tag = null;
         MicButton.IsEnabled = false;
@@ -185,6 +209,7 @@ public partial class HostSessionWindow : Window
         SendButton.IsEnabled = false;
         SetTilesEnabled(false);
         AddSystemLine("Connection lost");
+        _floatingBar?.UpdatePermissions(CurrentPermissions(), _protectSystemTools, false, false);
         Tick();
     }
 
@@ -210,11 +235,16 @@ public partial class HostSessionWindow : Window
         _ended = true;
         _connected = false;
         _waitingUntilUtc = null;
+        _pendingRequest = SessionPermissions.None;
+        CloseFloatingBar();
+        ChatToastWindow.DismissActive();
+        RestoreFullPanel(activate: false);
         StatusDot.Fill = (Brush)FindResource("TextMutedBrush");
         StatusText.Text = "Session ended";
         CountdownText.Text = reason;
         SessionButtons.Visibility = Visibility.Collapsed;
         RequestBar.Visibility = Visibility.Collapsed;
+        PendingRequestCleared?.Invoke();
         AddSystemLine($"Session ended: {reason}");
         ChatBox.IsEnabled = false;
         SendButton.IsEnabled = false;
@@ -225,18 +255,106 @@ public partial class HostSessionWindow : Window
         close.Start();
     }
 
-    public void AddRemoteChat(string who, string text) =>
+    public void AddRemoteChat(string who, string text)
+    {
         _chat.Add(new ChatLine(DateTime.Now.ToString("HH:mm"), who + ": ", text, (Brush)FindResource("AccentPrimaryBrush")));
+        if (ChatList.Items.Count > 0) ChatList.ScrollIntoView(ChatList.Items[^1]);
+        if (!IsVisible || WindowState == WindowState.Minimized || !IsActive)
+        {
+            _hasUnreadChat = true;
+            _floatingBar?.SetUnreadChat(true);
+            if (_connected && IsLoaded && Left > -2000)
+            {
+                ChatToastWindow.ShowMessage(who, text, () =>
+                {
+                    RestoreFullPanel(activate: true);
+                    ChatBox.Focus();
+                });
+            }
+        }
+    }
 
     /// <summary>The technician asks for more permissions; shows Allow / Deny in the panel.</summary>
     public void ShowPermissionRequest(SessionPermissions wanted)
     {
-        _pendingRequest = wanted;
-        RequestText.Text = $"{_remoteName} asks for: {Describe(wanted)}";
+        var added = wanted & ~_pendingRequest;
+        _pendingRequest |= wanted;
+        RequestText.Text = $"{_remoteName} asks for: {Describe(_pendingRequest)}";
         RequestBar.Visibility = Visibility.Visible;
-        AddSystemLine($"Asked for {Describe(wanted)}");
+        if (added != SessionPermissions.None) AddSystemLine($"Asked for {Describe(added)}");
+        RestoreFullPanel(activate: true);
+    }
+
+    /// <summary>Restores the full host session panel from minimized/floating-bar state.</summary>
+    public void RestoreFullPanel(bool activate = true)
+    {
+        _floatingBar?.Hide();
+        ShowInTaskbar = true;
+        if (!IsVisible) Show();
         if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
-        Activate();
+        if (activate) Activate();
+    }
+
+    private void OnHostWindowStateChanged()
+    {
+        if (WindowState != WindowState.Minimized || _ended || (!_connected && _waitingUntilUtc is null)) return;
+        EnsureFloatingBar();
+        ShowInTaskbar = false;
+        Hide();
+        _floatingBar!.Show();
+    }
+
+    private void EnsureFloatingBar()
+    {
+        if (_floatingBar is not null) return;
+        var bar = new HostFloatingBarWindow(_remoteName);
+        bar.PermissionToggled += perms =>
+        {
+            if (!_connected) return;
+            ApplyPermissions(perms);
+            ClearPendingSatisfiedBy(perms);
+            PermissionsChanged?.Invoke(perms);
+        };
+        bar.ProtectToolsToggled += on =>
+        {
+            _protectSystemTools = on;
+            _suppressTileEvents = true;
+            ProtectTile.IsChecked = on;
+            _suppressTileEvents = false;
+            if (_connected) ProtectToolsChanged?.Invoke(on);
+        };
+        bar.MicClicked += () => Mic_Click(this, new RoutedEventArgs());
+        bar.RestoreRequested += () => RestoreFullPanel(activate: true);
+        bar.EndClicked += () => EndRequested?.Invoke();
+        bar.UpdatePermissions(CurrentPermissions(), _protectSystemTools, _isMicOn, _connected);
+        bar.SetUnreadChat(_hasUnreadChat);
+        _floatingBar = bar;
+    }
+
+    private void CloseFloatingBar()
+    {
+        if (_floatingBar is null) return;
+        try { _floatingBar.Close(); } catch { /* already closing */ }
+        _floatingBar = null;
+    }
+
+    private void ClearPendingSatisfiedBy(SessionPermissions currentPerms)
+    {
+        if (_pendingRequest == SessionPermissions.None) return;
+        var remaining = _pendingRequest & ~currentPerms;
+        if (remaining == _pendingRequest) return;
+        var satisfied = _pendingRequest & currentPerms;
+        _pendingRequest = remaining;
+        if (satisfied != SessionPermissions.None) AddSystemLine($"You allowed {Describe(satisfied)}");
+        if (_pendingRequest == SessionPermissions.None)
+        {
+            RequestBar.Visibility = Visibility.Collapsed;
+            PendingRequestCleared?.Invoke();
+        }
+        else
+        {
+            RequestText.Text = $"{_remoteName} asks for: {Describe(_pendingRequest)}";
+        }
     }
 
     private void AllowRequest_Click(object sender, RoutedEventArgs e) => AnswerRequest(true);
@@ -244,10 +362,11 @@ public partial class HostSessionWindow : Window
 
     private void AnswerRequest(bool allow)
     {
-        RequestBar.Visibility = Visibility.Collapsed;
-        AddSystemLine(allow ? $"You allowed {Describe(_pendingRequest)}" : "You declined the request");
-        RequestAnswered?.Invoke(_pendingRequest, allow);
+        var answered = _pendingRequest;
         _pendingRequest = SessionPermissions.None;
+        RequestBar.Visibility = Visibility.Collapsed;
+        AddSystemLine(allow ? $"You allowed {Describe(answered)}" : "You declined the request");
+        RequestAnswered?.Invoke(answered, allow);
     }
 
     private void Tile_Click(object sender, RoutedEventArgs e)
@@ -255,10 +374,15 @@ public partial class HostSessionWindow : Window
         if (_suppressTileEvents) return;
         if (ReferenceEquals(sender, ProtectTile))
         {
-            if (_connected) ProtectToolsChanged?.Invoke(ProtectTile.IsChecked == true);
+            _protectSystemTools = ProtectTile.IsChecked == true;
+            _floatingBar?.UpdatePermissions(CurrentPermissions(), _protectSystemTools, _isMicOn, _connected);
+            if (_connected) ProtectToolsChanged?.Invoke(_protectSystemTools);
             return;
         }
-        if (_connected) PermissionsChanged?.Invoke(CurrentPermissions());
+        var currentPerms = CurrentPermissions();
+        ClearPendingSatisfiedBy(currentPerms);
+        _floatingBar?.UpdatePermissions(currentPerms, _protectSystemTools, _isMicOn, _connected);
+        if (_connected) PermissionsChanged?.Invoke(currentPerms);
     }
 
     private void Mic_Click(object sender, RoutedEventArgs e)
@@ -267,11 +391,14 @@ public partial class HostSessionWindow : Window
         if (result is null) return;
         if (result.Value.Error is { } error)
         {
+            RestoreFullPanel(activate: true);
             MrDialog.Show("Microphone", error, DialogKind.Warning, owner: this);
             return;
         }
-        MicText.Text = result.Value.On ? "Mic on" : "Mic off";
-        MicButton.Tag = result.Value.On ? "On" : null;
+        _isMicOn = result.Value.On;
+        MicText.Text = _isMicOn ? "Mic on" : "Mic off";
+        MicButton.Tag = _isMicOn ? "On" : null;
+        _floatingBar?.UpdatePermissions(CurrentPermissions(), _protectSystemTools, _isMicOn, _connected);
     }
 
     private void End_Click(object sender, RoutedEventArgs e) => EndRequested?.Invoke();
@@ -313,7 +440,9 @@ public partial class HostSessionWindow : Window
     {
         if (_connected && _connectedAtUtc is { } start)
         {
-            StatusText.Text = $"Connected  {DateTime.UtcNow - start:hh\\:mm\\:ss}";
+            var elapsed = DateTime.UtcNow - start;
+            StatusText.Text = $"Connected  {elapsed:hh\\:mm\\:ss}";
+            _floatingBar?.UpdateStatus(true, false, $"{elapsed:hh\\:mm\\:ss}");
             return;
         }
         if (_waitingUntilUtc is { } until)
@@ -322,6 +451,7 @@ public partial class HostSessionWindow : Window
             if (rest < TimeSpan.Zero) rest = TimeSpan.Zero;
             StatusText.Text = "Connection lost";
             CountdownText.Text = $"{_remoteName} can continue for {rest:m\\:ss}. Press End session to stop this.";
+            _floatingBar?.UpdateStatus(false, true, $"{rest:m\\:ss}");
             return;
         }
         if (_ended || _decision.Task.IsCompleted) return;
@@ -391,6 +521,8 @@ public partial class HostSessionWindow : Window
         {
             _decision.TrySetResult(new HostDecision(false, SessionPermissions.None, false, false)); // closed = decline
         }
+        CloseFloatingBar();
+        ChatToastWindow.DismissActive();
         _timer.Stop();
         base.OnClosing(e);
     }

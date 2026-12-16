@@ -207,6 +207,16 @@ public sealed class MainViewModel : ObservableObject
         ClearLogsCommand = new RelayCommand(() => LogEntries.Clear());
         SendHostChatCommand = new AsyncRelayCommand(SendHostChatAsync, () => !string.IsNullOrWhiteSpace(HostChatInput));
         AllowFirewallCommand = new AsyncRelayCommand(AllowFirewallAsync);
+        DownloadUpdateCommand = new RelayCommand(() =>
+        {
+            if (!string.IsNullOrEmpty(_updateDownloadUrl)) UpdateCheckService.OpenTrustedUrl(_updateDownloadUrl);
+        });
+        OpenUpdateReleaseCommand = new RelayCommand(() =>
+        {
+            if (!string.IsNullOrEmpty(_updateReleaseUrl)) UpdateCheckService.OpenTrustedUrl(_updateReleaseUrl);
+        });
+        DismissUpdateCommand = new RelayCommand(() => IsUpdateAvailable = false);
+        CheckUpdatesCommand = new AsyncRelayCommand(() => CheckForUpdatesAsync(userInitiated: true));
     }
 
     public string LogDirectory { get; }
@@ -331,6 +341,22 @@ public sealed class MainViewModel : ObservableObject
     public ICommand ClearLogsCommand { get; }
     public ICommand SendHostChatCommand { get; }
     public ICommand AllowFirewallCommand { get; }
+    public ICommand DownloadUpdateCommand { get; }
+    public ICommand OpenUpdateReleaseCommand { get; }
+    public ICommand DismissUpdateCommand { get; }
+    public ICommand CheckUpdatesCommand { get; }
+
+    private bool _isUpdateAvailable;
+    private string _updateBannerTitle = string.Empty;
+    private string _updateBannerSubtitle = string.Empty;
+    private string _updateCheckStatus = string.Empty;
+    private string _updateDownloadUrl = string.Empty;
+    private string _updateReleaseUrl = string.Empty;
+
+    public bool IsUpdateAvailable { get => _isUpdateAvailable; private set => SetProperty(ref _isUpdateAvailable, value); }
+    public string UpdateBannerTitle { get => _updateBannerTitle; private set => SetProperty(ref _updateBannerTitle, value); }
+    public string UpdateBannerSubtitle { get => _updateBannerSubtitle; private set => SetProperty(ref _updateBannerSubtitle, value); }
+    public string UpdateCheckStatus { get => _updateCheckStatus; private set => SetProperty(ref _updateCheckStatus, value); }
 
     /// <summary>True when Windows Firewall stops other PCs on the local network from connecting to this PC.</summary>
     public bool IsFirewallBlocked { get => _isFirewallBlocked; private set => SetProperty(ref _isFirewallBlocked, value); }
@@ -358,6 +384,24 @@ public sealed class MainViewModel : ObservableObject
         IsFirewallBlocked = !await Task.Run(_firewall.IsInboundAllowed);
         if (IsFirewallBlocked) _logger.LogWarning("Windows Firewall blocks incoming connections to MyRemote on this PC");
         _logger.LogInformation("MainViewModel initialized for DeviceId {DeviceId}", DeviceId);
+        _ = CheckForUpdatesAsync(userInitiated: false);
+    }
+
+    private async Task CheckForUpdatesAsync(bool userInitiated)
+    {
+        if (userInitiated) UpdateCheckStatus = "Checking for updates…";
+        var info = await UpdateCheckService.CheckAsync(AppVersion, _logger);
+        if (info is null)
+        {
+            if (userInitiated) UpdateCheckStatus = $"You are on the latest version ({AppVersion}), or GitHub could not be reached.";
+            return;
+        }
+        _updateDownloadUrl = info.DownloadUrl;
+        _updateReleaseUrl = info.ReleaseUrl;
+        UpdateBannerTitle = $"MyRemote {info.Version} is available";
+        UpdateBannerSubtitle = $"You are running {AppVersion}. Download the new portable MyRemote.exe from GitHub.";
+        UpdateCheckStatus = $"Update available: {info.Version}";
+        IsUpdateAvailable = true;
     }
 
     public Task ConnectToDiscoveredPeerAsync(DiscoveredPeer peer) => ConnectByIdAsync(peer.DeviceId);

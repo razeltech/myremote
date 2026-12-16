@@ -1,0 +1,503 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>MyRemote — Consent-First Windows Remote Desktop</title>
+  <meta name="description" content="MyRemote is a free, open-source, consent-first remote desktop for Windows. Single portable executable, no accounts, no background service, direct LAN TLS and Internet P2P." />
+  <meta name="theme-color" content="#0F1115" />
+  <link rel="icon" href="assets/myremote.ico" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="scroll-progress" id="scroll-progress" aria-hidden="true"></div>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#top">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+            <rect x="1.5" y="2.5" width="13" height="9" rx="1.5" stroke="currentColor" stroke-width="1.5" />
+            <path d="M5.5 13.5H10.5M8 11.5V13.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+          </svg>
+        </span>
+        <span>MyRemote</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Primary sections">
+        <a href="#story">Why it exists</a>
+        <a href="#walkthrough">How a session works</a>
+        <a href="#architecture">Security &amp; Network</a>
+        <a href="#compare">Comparison</a>
+        <a href="#download">Download</a>
+      </nav>
+
+      <div class="header-actions">
+        <button type="button" class="btn btn-secondary btn-icon" id="theme-toggle" aria-label="Switch color theme">
+          Light theme
+        </button>
+        <a class="btn btn-primary" id="header-download-btn" href="https://github.com/razeltech/myremote/releases/download/v1.1.0/MyRemote.exe">
+          Download
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <!-- Hero -->
+    <section class="hero">
+      <div class="container hero-grid">
+        <div>
+          <span class="label-plain">
+            <span class="label-dot" aria-hidden="true"></span>
+            <span>Windows 10 &amp; 11 x64 · MIT Open Source</span>
+          </span>
+
+          <h1>Help someone's PC. Never leave a door open.</h1>
+
+          <p class="hero-lead">
+            MyRemote is a free, portable remote desktop built with .NET 9 and WPF.
+            No accounts, no subscriptions, no background service—every session begins only when the person at the other keyboard clicks Accept.
+          </p>
+
+          <div class="hero-cta-row">
+            <a class="btn btn-primary btn-lg" id="hero-download-btn" href="https://github.com/razeltech/myremote/releases/download/v1.1.0/MyRemote.exe">
+              Download MyRemote.exe
+            </a>
+            <a class="btn btn-secondary btn-lg" id="hero-release-link" href="https://github.com/razeltech/myremote/releases/latest" target="_blank" rel="noopener noreferrer">
+              Release notes
+            </a>
+          </div>
+
+          <div class="release-meta-line" aria-live="polite">
+            <span id="hero-version">v1.1.0</span>
+            <span class="release-meta-sep" aria-hidden="true">/</span>
+            <span id="hero-size">78.7 MB</span>
+            <span class="release-meta-sep" aria-hidden="true">/</span>
+            <span id="hero-date">2026-12-16</span>
+            <span class="release-meta-sep" aria-hidden="true">/</span>
+            <span>Single portable .exe</span>
+          </div>
+
+          <dl class="hero-facts">
+            <div class="fact-item">
+              <dt>Consent model</dt>
+              <dd>6 live permission toggles</dd>
+            </div>
+            <div class="fact-item">
+              <dt>Transport</dt>
+              <dd>LAN TLS &amp; Internet P2P</dd>
+            </div>
+            <div class="fact-item">
+              <dt>Emergency stop</dt>
+              <dd>Ctrl+Alt+F12 anytime</dd>
+            </div>
+          </dl>
+        </div>
+
+        <figure class="window-frame" style="margin: 0;">
+          <img src="assets/screenshots/main-home.png" alt="MyRemote main window showing a Device ID, security code, and recent device cards." width="1000" height="620" />
+          <figcaption class="window-caption">
+            <span>Main window · Ready for LAN and internet connections</span>
+            <code>DPAPI Device ID</code>
+          </figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <!-- Chapter 1: Scrollytelling thesis -->
+    <section class="section section--alt" id="story">
+      <div class="container narrative-flow">
+        <div class="narrative-sticky">
+          <span class="label-plain">
+            <span class="label-dot label-dot--accent" aria-hidden="true"></span>
+            <span>01 / Why it exists</span>
+          </span>
+          <h2>Most remote tools optimize for permanent access. Everyday support needs the opposite.</h2>
+          <p>
+            When you fix a relative's printer, check an office laptop, or walk a client through a setup, neither of you wants an installer, a commercial-use timeout, or an always-on agent sitting in Services.
+          </p>
+        </div>
+
+        <div class="tension-list">
+          <article class="tension-item">
+            <span class="label-plain">Zero accounts, zero timers</span>
+            <h3>Open the executable and share a 9-digit Device ID.</h3>
+            <p>
+              Both PCs run the same portable <code>MyRemote.exe</code>. Nobody signs up for a cloud dashboard, nobody gets cut off mid-call by a free-tier timer, and there is nothing to uninstall afterward.
+            </p>
+          </article>
+
+          <article class="tension-item">
+            <span class="label-plain">No unattended background agent</span>
+            <h3>If MyRemote is closed, nobody can connect.</h3>
+            <p>
+              There is no hidden Windows service listening while the PC is idle or locked. A connection request appears only while the person being helped has MyRemote running, and unanswered prompts auto-decline.
+            </p>
+          </article>
+
+          <article class="tension-item">
+            <span class="label-plain">Least privilege on screen</span>
+            <h3>The person being helped stays in charge the entire time.</h3>
+            <p>
+              They pick which permissions to grant—mouse/keyboard, clipboard, files, voice, chat, and system-tool protection—and can turn any of them off mid-session or hit <code>Ctrl+Alt+F12</code> to end everything immediately.
+            </p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Chapter 2: Sticky Session Walkthrough -->
+    <section class="section" id="walkthrough">
+      <div class="container">
+        <div class="section-header">
+          <span class="label-plain">
+            <span class="label-dot label-dot--accent" aria-hidden="true"></span>
+            <span>02 / A session, step by step</span>
+          </span>
+          <h2>Every connection follows four visible steps.</h2>
+          <p>Scroll through the sequence or select any stage to inspect the actual Windows interface.</p>
+        </div>
+
+        <div class="walkthrough-grid">
+          <div class="step-list" role="tablist" aria-label="Session walkthrough stages">
+            <button type="button" class="story-step is-active" data-step="0" aria-selected="true">
+              <span class="story-step-index">STEP 01 / DISCOVER &amp; DIAL</span>
+              <h3>Connect by Device ID or local card</h3>
+              <p>
+                Enter the other PC's 9-digit Device ID or click a recent card. On the same Wi-Fi or Ethernet network, MyRemote finds peers automatically and connects directly over TLS without touching the internet.
+              </p>
+              <span class="story-step-note">Cancel works immediately at any point while connecting.</span>
+            </button>
+
+            <button type="button" class="story-step" data-step="1" aria-selected="false">
+              <span class="story-step-index">STEP 02 / VERIFY &amp; CONSENT</span>
+              <h3>Explicit approval with verified identity</h3>
+              <p>
+                The other PC sees who is calling, whether they are a known device or a first-time caller, and a matching security code. Accept unlocks after 1.5 seconds to prevent accidental clicks; ignored requests time out automatically.
+              </p>
+              <span class="story-step-note">Permissions are toggled before a single screen frame leaves the PC.</span>
+            </button>
+
+            <button type="button" class="story-step" data-step="2" aria-selected="false">
+              <span class="story-step-index">STEP 03 / LIVE CONTROL &amp; GUARDRAILS</span>
+              <h3>Dockable host panel and protected tools</h3>
+              <p>
+                Once accepted, the request window docks cleanly to the bottom-right corner with a live timer, permission tiles, and chat. By default, Command Prompt, PowerShell, Terminal, Task Manager, Registry Editor, and MMC cannot be operated remotely.
+              </p>
+              <span class="story-step-note">Need clipboard or file transfer later? Ask with one click; the host allows or denies.</span>
+            </button>
+
+            <button type="button" class="story-step" data-step="3" aria-selected="false">
+              <span class="story-step-index">STEP 04 / RESILIENCE &amp; BOTH DIRECTIONS</span>
+              <h3>Auto-reconnect on drops and two-way isolation</h3>
+              <p>
+                In v1.1.0, dropped Wi-Fi or network switches resume automatically for up to two minutes with the same verified device—without asking Accept again—while the host panel clearly shows who can return. You can also help another PC while someone helps yours; your remote viewer window is excluded from capture.
+              </p>
+              <span class="story-step-note">Dirty-tile capture keeps typing sharp even over slow links.</span>
+            </button>
+          </div>
+
+          <div class="stage-sticky">
+            <div class="stage-frame">
+              <div class="stage-topbar">
+                <span class="label-plain" id="stage-label">
+                  <span class="label-dot label-dot--accent" aria-hidden="true"></span>
+                  <span id="stage-label-text">Step 01 · Connecting dialog</span>
+                </span>
+                <div class="stage-tabs" aria-label="Jump to stage">
+                  <button type="button" class="stage-tab is-active" data-step-jump="0">01</button>
+                  <button type="button" class="stage-tab" data-step-jump="1">02</button>
+                  <button type="button" class="stage-tab" data-step-jump="2">03</button>
+                  <button type="button" class="stage-tab" data-step-jump="3">04</button>
+                </div>
+              </div>
+
+              <div class="stage-visual">
+                <img id="stage-image" src="assets/screenshots/dialog-connecting.png" alt="MyRemote connecting dialog waiting for the remote user to accept." />
+              </div>
+
+              <div class="stage-footer">
+                <p id="stage-caption">
+                  Waiting for the remote PC to accept. The UI stays responsive and Cancel aborts the handshake cleanly.
+                </p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Chapter 3: Security, Networking & Honest Boundaries -->
+    <section class="section section--alt" id="architecture">
+      <div class="container">
+        <div class="section-header">
+          <span class="label-plain">
+            <span class="label-dot label-dot--accent" aria-hidden="true"></span>
+            <span>03 / Security &amp; Architecture</span>
+          </span>
+          <h2>Built to hold up under untrusted networks.</h2>
+          <p>
+            Every security check, protocol limit, and network fallback is open source in the repository—and documented alongside its real-world boundaries.
+          </p>
+        </div>
+
+        <div class="spec-grid">
+          <article class="spec-card">
+            <span class="label-plain">Cryptographic identity</span>
+            <h3>Signed handshakes bound to the encrypted channel</h3>
+            <ul class="spec-list">
+              <li>Device IDs derive from each PC's own key, protected at rest with Windows DPAPI.</li>
+              <li>Handshakes are cryptographically bound to the TLS or DTLS session so signaling relays cannot impersonate peers.</li>
+              <li>Known devices are pinned automatically; unfamiliar callers display a clear NEW device warning and security code.</li>
+              <li>Received files are marked with Mark-of-the-Web so Windows warns before execution.</li>
+            </ul>
+          </article>
+
+          <article class="spec-card">
+            <span class="label-plain">Direct networking</span>
+            <h3>LAN-first TLS, Internet WebRTC P2P</h3>
+            <ul class="spec-list">
+              <li>Automatic UDP discovery on local networks establishes direct TLS 1.2/1.3 sessions with no internet required.</li>
+              <li>Cross-network sessions exchange offers via free signaling, then connect peer-to-peer using WebRTC DataChannels.</li>
+              <li>v1.1.0 opens paths symmetrically from both sides and probes port ranges to survive strict home routers and mobile hotspots.</li>
+              <li>Automatic recovery detects dead links after 15 s and resumes within a 2-minute window.</li>
+            </ul>
+          </article>
+
+          <article class="spec-card">
+            <span class="label-plain">Session ergonomics</span>
+            <h3>Responsive control without sacrificing host safety</h3>
+            <ul class="spec-list">
+              <li>Tile-based dirty-region capture sends changed screen regions at full text sharpness instead of re-encoding static pixels.</li>
+              <li>Separate prioritized framing keeps mouse movement and keystrokes responsive during large file transfers.</li>
+              <li>Copy and paste files or folders in either direction—each transfer asks the host for explicit consent.</li>
+              <li>MyRemote windows and protected admin tools block remote input injection even when Control is granted.</li>
+            </ul>
+          </article>
+        </div>
+
+        <div class="limits-box">
+          <span class="label-plain">
+            <span class="label-dot label-dot--warning" aria-hidden="true"></span>
+            <span>Intentional boundaries</span>
+          </span>
+          <h3>What MyRemote does not do—and why</h3>
+          <div class="limits-grid">
+            <p>
+              <strong>Both PCs on strict mobile CGNAT</strong>
+              Without a paid relay server, two symmetric carrier-grade NATs cannot punch through directly. One standard home/office router paired with a hotspot works much better in v1.1.0.
+            </p>
+            <p>
+              <strong>Windows UAC &amp; Lock Screen</strong>
+              Because MyRemote runs without an elevated background Windows service, secure desktop prompts pause remote input until the person at the PC dismisses them locally.
+            </p>
+            <p>
+              <strong>Unattended server access</strong>
+              MyRemote never accepts connections silently in the background. Only an already-accepted session that dropped unexpectedly can auto-resume for up to two minutes.
+            </p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Chapter 4: Comparison -->
+    <section class="section" id="compare">
+      <div class="container">
+        <div class="section-header">
+          <span class="label-plain">
+            <span class="label-dot label-dot--accent" aria-hidden="true"></span>
+            <span>04 / How it compares</span>
+          </span>
+          <h2>Where MyRemote fits alongside other remote desktops.</h2>
+          <p>
+            Different tools solve different jobs. Here is an honest comparison across the details that matter when you are helping someone on Windows.
+          </p>
+        </div>
+
+        <div class="table-wrap">
+          <table class="compare-table">
+            <thead>
+              <tr>
+                <th scope="col">Capability</th>
+                <th scope="col" class="col-myremote">MyRemote</th>
+                <th scope="col">TeamViewer</th>
+                <th scope="col">AnyDesk</th>
+                <th scope="col">RustDesk</th>
+                <th scope="col">Chrome Remote Desktop</th>
+                <th scope="col">Windows Quick Assist</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <th scope="row">Account required</th>
+                <td class="col-myremote">No</td>
+                <td>Yes (helper account)</td>
+                <td>No (limited free tier)</td>
+                <td>No</td>
+                <td>Yes (Google account)</td>
+                <td>Yes (Microsoft account for helper)</td>
+              </tr>
+              <tr>
+                <th scope="row">Portable / zero install</th>
+                <td class="col-myremote">Single .exe, no service</td>
+                <td>Run-only option or installer</td>
+                <td>Portable .exe, optional service</td>
+                <td>Portable .exe, optional service</td>
+                <td>Browser extension + host service</td>
+                <td>Pre-installed / Store app</td>
+              </tr>
+              <tr>
+                <th scope="row">Pricing &amp; time limits</th>
+                <td class="col-myremote">100% free, MIT open source, no limits</td>
+                <td>Free personal; commercial-use flags &amp; timeouts</td>
+                <td>Free personal; commercial prompts</td>
+                <td>Open source; paid pro / self-host relays</td>
+                <td>Free</td>
+                <td>Free</td>
+              </tr>
+              <tr>
+                <th scope="row">Live granular consent</th>
+                <td class="col-myremote">6 live toggles + per-file paste prompt</td>
+                <td>Basic access profiles</td>
+                <td>Permission profiles</td>
+                <td>Permission toggles</td>
+                <td>Share or full control only</td>
+                <td>View or full control only</td>
+              </tr>
+              <tr>
+                <th scope="row">System-tool protection</th>
+                <td class="col-myremote">Blocks CMD, PowerShell, Regedit, TaskMgr by default</td>
+                <td>No built-in tool lock</td>
+                <td>No built-in tool lock</td>
+                <td>No built-in tool lock</td>
+                <td>No built-in tool lock</td>
+                <td>No built-in tool lock</td>
+              </tr>
+              <tr>
+                <th scope="row">Offline LAN direct TLS</th>
+                <td class="col-myremote">Yes, automatic discovery</td>
+                <td>Optional LAN IP mode</td>
+                <td>Direct LAN discovery</td>
+                <td>Direct IP (requires setup)</td>
+                <td>No (requires Google relay)</td>
+                <td>No (requires Microsoft cloud)</td>
+              </tr>
+              <tr>
+                <th scope="row">Unattended access</th>
+                <td class="col-myremote">Disabled by design</td>
+                <td>Supported</td>
+                <td>Supported</td>
+                <td>Supported</td>
+                <td>Supported</td>
+                <td>No</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="compare-notes">
+          <div class="compare-note">
+            <span class="label-plain">Best fit for MyRemote</span>
+            <h3>Helping family, friends, and clients on Windows</h3>
+            <p>
+              Ideal when you want zero sign-up friction, guaranteed open-source transparency, offline LAN support, and strong protection so the helper cannot touch admin tools or remain connected unseen.
+            </p>
+          </div>
+          <div class="compare-note">
+            <span class="label-plain">When to pick another tool</span>
+            <h3>Headless servers, macOS/Linux, or double-CGNAT</h3>
+            <p>
+              If you manage unattended servers, need cross-OS support beyond Windows, or routinely connect two mobile-hotspot PCs behind strict carrier NATs, RustDesk (with your own relay) or AnyDesk is a better fit.
+            </p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Chapter 5: Live Latest Release Download -->
+    <section class="section section--alt" id="download">
+      <div class="container">
+        <div class="release-panel">
+          <div>
+            <span class="label-plain">
+              <span class="label-dot" aria-hidden="true"></span>
+              <span>05 / Latest Release</span>
+            </span>
+            <h2 id="release-title">MyRemote 1.1.0</h2>
+            <p class="release-subtitle" id="release-subtitle">
+              Smoother dirty-tile capture, symmetric P2P path opening, 2-minute auto-reconnect, bidirectional file copy/paste, and simultaneous host + viewer sessions.
+            </p>
+
+            <ul class="release-highlights" id="release-highlights">
+              <li>Automatic recovery after Wi-Fi, hotspot, or Ethernet changes within seconds.</li>
+              <li>2-minute session auto-resume on dropped connections without re-prompting Accept.</li>
+              <li>Only changed screen tiles are sent; input stays ahead of picture and file queues.</li>
+              <li>Copy and paste files or folders in both directions with explicit host consent.</li>
+            </ul>
+
+            <div class="hero-cta-row">
+              <a class="btn btn-primary btn-lg" id="footer-download-btn" href="https://github.com/razeltech/myremote/releases/download/v1.1.0/MyRemote.exe">
+                Download MyRemote.exe
+              </a>
+              <a class="btn btn-secondary btn-lg" id="footer-release-link" href="https://github.com/razeltech/myremote/releases/tag/v1.1.0" target="_blank" rel="noopener noreferrer">
+                View full release on GitHub
+              </a>
+            </div>
+
+            <p class="smartscreen-note">
+              Portable single-file Windows 10/11 (x64) executable. Because the binary is not EV code-signed yet, Windows SmartScreen may ask you to choose <em>More info &rarr; Run anyway</em>.
+            </p>
+          </div>
+
+          <div class="release-box">
+            <span class="label-plain" style="margin-bottom: 14px;">
+              <span class="label-dot label-dot--accent" aria-hidden="true"></span>
+              <span id="api-status-text">Latest GitHub Release</span>
+            </span>
+
+            <dl class="release-kv">
+              <dt>Version</dt>
+              <dd id="rel-tag">v1.1.0</dd>
+              <dt>Published</dt>
+              <dd id="rel-date">2026-12-16</dd>
+              <dt>Asset</dt>
+              <dd id="rel-asset">MyRemote.exe</dd>
+              <dt>Size</dt>
+              <dd id="rel-size">82,523,504 bytes (78.7 MB)</dd>
+              <dt>SHA-256</dt>
+              <dd id="rel-sha">4f180b63f9f5a47f37ca98a1892e746364fd358977f064204e9ffbd27d806f63</dd>
+            </dl>
+
+            <div class="verify-block">
+              <div class="verify-header">
+                <span class="label-plain">Verify in PowerShell</span>
+                <button type="button" class="btn btn-secondary btn-icon" id="copy-verify-btn">Copy</button>
+              </div>
+              <pre class="verify-code" id="verify-cmd">Get-FileHash .\MyRemote.exe -Algorithm SHA256</pre>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div>
+        <strong>MyRemote</strong> · Built by <a href="https://github.com/razeltech" target="_blank" rel="noopener noreferrer">Razel Tech</a> · MIT License
+      </div>
+      <div class="footer-links">
+        <a href="https://github.com/razeltech/myremote" target="_blank" rel="noopener noreferrer">Repository</a>
+        <a href="https://github.com/razeltech/myremote/releases" target="_blank" rel="noopener noreferrer">Releases</a>
+        <a href="https://github.com/razeltech/myremote/blob/main/SECURITY.md" target="_blank" rel="noopener noreferrer">Security</a>
+        <a href="https://github.com/razeltech/myremote/blob/main/NETWORKING.md" target="_blank" rel="noopener noreferrer">Networking</a>
+        <a href="https://github.com/razeltech/myremote/blob/main/CHANGELOG.md" target="_blank" rel="noopener noreferrer">Changelog</a>
+        <a href="https://github.com/razeltech/myremote/issues" target="_blank" rel="noopener noreferrer">Issues</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="app.js" defer></script>
+</body>
+</html>

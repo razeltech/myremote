@@ -113,27 +113,8 @@ public sealed class MainViewModel : ObservableObject
             });
         };
 
-        _sessionManager.StateChanged += (_, state) =>
-        {
-            Application.Current?.Dispatcher.Invoke(async () =>
-            {
-                ConnectionState = state;
-                OnPropertyChanged(nameof(ConnectionStateLabel));
-                OnPropertyChanged(nameof(IsConnected));
-                var session = _sessionManager.CurrentSession;
-                IsHostSessionActive = session is { IsHost: true } && state == ConnectionState.Connected;
-                ActiveHostBannerText = session is null
-                    ? string.Empty
-                    : session.IsHost
-                        ? $"ACTIVE REMOTE CONTROL by {session.RemoteDisplayName} ({session.RemoteDeviceId}, {session.RemoteEndpoint}) — Permissions: {session.GrantedPermissions}. Press Ctrl+Alt+F12 at any time to end it."
-                        : $"Controlling {session.RemoteDeviceId} ({session.RemoteEndpoint})";
-
-                if (state == ConnectionState.Idle)
-                {
-                    await RefreshHistoryAsync();
-                }
-            });
-        };
+        _sessionManager.StateChanged += (_, state) => Application.Current?.Dispatcher.Invoke(() => OnSessionStateAsync(state));
+        _coordinator.OutgoingSessions.StateChanged += (_, state) => Application.Current?.Dispatcher.Invoke(() => OnSessionStateAsync(state));
 
         _coordinator.HostSessionStarted += (_, session) =>
         {
@@ -649,6 +630,22 @@ public sealed class MainViewModel : ObservableObject
         MrDialog.Show("Check the address", "Enter the other PC's 9-digit Device ID (for example 482-910-334) or an IP address.", DialogKind.Info);
     }
 
+    /// <summary>Somebody connected to this PC comes first; otherwise the session this PC started.</summary>
+    private async Task OnSessionStateAsync(ConnectionState changedTo)
+    {
+        var session = _sessionManager.CurrentSession ?? _coordinator.OutgoingSessions.CurrentSession;
+        ConnectionState = _sessionManager.State != ConnectionState.Idle ? _sessionManager.State : _coordinator.OutgoingSessions.State;
+        OnPropertyChanged(nameof(ConnectionStateLabel));
+        OnPropertyChanged(nameof(IsConnected));
+        IsHostSessionActive = _sessionManager.CurrentSession is { IsHost: true };
+        ActiveHostBannerText = session is null
+            ? string.Empty
+            : session.IsHost
+                ? $"ACTIVE REMOTE CONTROL by {session.RemoteDisplayName} ({session.RemoteDeviceId}, {session.RemoteEndpoint}) — Permissions: {session.GrantedPermissions}. Press Ctrl+Alt+F12 at any time to end it."
+                : $"Controlling {session.RemoteDeviceId} ({session.RemoteEndpoint})";
+        if (changedTo == ConnectionState.Idle) await RefreshHistoryAsync();
+    }
+
     private bool _connectInProgress;
 
     /// <summary>
@@ -698,7 +695,7 @@ public sealed class MainViewModel : ObservableObject
                     else if (s == ConnectionState.Connecting) dlg.SetPhase("Connecting securely…");
                 }
 
-                _sessionManager.StateChanged += OnState;
+                _coordinator.OutgoingSessions.StateChanged += OnState;
                 dlg.Show();
                 StatusMessage = $"Connecting to {target}…";
                 SessionApprovalResult result;
@@ -719,7 +716,7 @@ public sealed class MainViewModel : ObservableObject
                 }
                 finally
                 {
-                    _sessionManager.StateChanged -= OnState;
+                    _coordinator.OutgoingSessions.StateChanged -= OnState;
                     dlg.CloseQuietly();
                 }
 

@@ -44,6 +44,13 @@ public sealed class RemotePeerTransport(
     public Func<SessionRequest, CancellationToken, Task<SessionApprovalResult>>? IncomingApprovalHandler { get; set; }
 
     public event EventHandler<byte[]>? ScreenFrameReceived;
+    public event EventHandler<byte[]>? ScreenTilesReceived;
+    public event EventHandler<byte>? CursorShapeReceived;
+    public event EventHandler<PeerFeature>? PeerFeaturesReceived;
+    public event EventHandler<CopiedFilesPayload>? CopiedFilesReceived;
+    public event EventHandler<bool>? CopiedFilesRequested;
+    public event EventHandler<FileDecisionPayload>? FilesReadyReceived;
+    public bool ExpectsFiles { get; set; }
     public event EventHandler<byte[]>? InputCommandPayloadReceived;
     public event EventHandler<byte[]>? MonitorListPayloadReceived;
     public event EventHandler<int>? SelectMonitorRequested;
@@ -68,6 +75,7 @@ public sealed class RemotePeerTransport(
     public bool IsSessionActive => _activeStream is not null && sessionManager.State == ConnectionState.Connected;
 
     public bool IsCongested => false;
+    public int FrameBudgetBytes => 512 * 1024;
 
     /// <summary>True when the last outgoing attempt never reached the other PC (no TCP connection: firewall/offline).</summary>
     public bool LastFailureUnreachable { get; private set; }
@@ -103,7 +111,8 @@ public sealed class RemotePeerTransport(
         int port,
         SessionPermissions requestedPermissions,
         CancellationToken cancellationToken = default,
-        string? expectedDeviceId = null)
+        string? expectedDeviceId = null,
+        bool resume = false)
     {
         if (!sessionManager.TryTransition(ConnectionState.Idle, ConnectionState.Connecting))
         {
@@ -117,7 +126,7 @@ public sealed class RemotePeerTransport(
 
         try
         {
-            client = new TcpClient();
+            client = new TcpClient { NoDelay = true }; // mouse and keys must not wait to be bundled
             using (var connectCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
             {
                 // A PC found by LAN discovery answers within milliseconds; don't make the user wait long.
@@ -164,7 +173,7 @@ public sealed class RemotePeerTransport(
 
             // 2. Prove who we are and ask for consent.
             sessionManager.TryTransition(ConnectionState.Connecting, ConnectionState.AwaitingHostApproval);
-            var hello = SessionHandshake.CreateHello(signer, localIdentity.DeviceId, localDisplayName, requestedPermissions, binding, hostHello!);
+            var hello = SessionHandshake.CreateHello(signer, localIdentity.DeviceId, localDisplayName, requestedPermissions, binding, hostHello!) with { Resume = resume };
             await WireFraming.WriteJsonAsync(ssl, WireMessageType.HelloRequest, hello, cancellationToken).ConfigureAwait(false);
 
             // The host user may take a while to click Accept; wait a little longer than the host-side timeout.
@@ -202,8 +211,9 @@ public sealed class RemotePeerTransport(
                 RemoteSecurityCode: host.SecurityCode,
                 RemoteIsKnownDevice: trustLevel == PeerTrust.Known);
 
+            var sessionToken = _sessionCts.Token; // starting the session may end it at once
             sessionManager.StartSession(session);
-            _ = Task.Run(() => ReadLoopAsync(ssl, isHost: false, _sessionCts.Token));
+            _ = Task.Run(() => ReadLoopAsync(ssl, isHost: false, sessionToken));
 
             return new SessionApprovalResult(true, session.GrantedPermissions, approval.SessionToken, null);
         }
@@ -243,6 +253,7 @@ public sealed class RemotePeerTransport(
             try
             {
                 var client = await _listener.AcceptTcpClientAsync(ct).ConfigureAwait(false);
+                client.NoDelay = true;
                 _ = Task.Run(() => HandleIncomingClientAsync(client, localIdentity, ct), ct);
             }
             catch (OperationCanceledException)
@@ -333,7 +344,8 @@ public sealed class RemotePeerTransport(
                 RequestedAtUtc: DateTimeOffset.UtcNow,
                 Nonce: hello.Nonce,
                 SecurityCode: requester.SecurityCode,
-                IsKnownDevice: trustLevel == PeerTrust.Known);
+                IsKnownDevice: trustLevel == PeerTrust.Known,
+                IsResume: hello.Resume);
 
             using var approvalCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             approvalCts.CancelAfter(ApprovalTimeout);
@@ -358,6 +370,7 @@ public sealed class RemotePeerTransport(
             _activeClient = client;
             _activeStream = ssl;
             _sessionCts = new CancellationTokenSource();
+            var sessionToken = _sessionCts.Token; // starting the session may end it at once
             claimedState = false; // ownership passes to the session; ReadLoopAsync cleans up
 
             sessionManager.StartSession(new RemoteSession(
@@ -373,7 +386,7 @@ public sealed class RemotePeerTransport(
                 SessionToken: approval.SessionToken,
                 RemoteSecurityCode: requester.SecurityCode,
                 RemoteIsKnownDevice: trustLevel == PeerTrust.Known));
-            await ReadLoopAsync(ssl, isHost: true, _sessionCts.Token).ConfigureAwait(false);
+            await ReadLoopAsync(ssl, isHost: true, sessionToken).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -396,6 +409,7 @@ public sealed class RemotePeerTransport(
     private async Task ReadLoopAsync(SslStream stream, bool isHost, CancellationToken ct)
     {
         string reason = "Connection closed";
+        bool lost = true; // a deliberate end arrives as a message and is handled by the dispatcher
         try
         {
             while (!ct.IsCancellationRequested)
@@ -403,9 +417,10 @@ public sealed class RemotePeerTransport(
                 var frame = await WireFraming.ReadFrameAsync(stream, ct).ConfigureAwait(false);
                 if (frame is null)
                 {
-                    reason = "Remote peer disconnected";
+                    reason = "Connection lost";
                     break;
                 }
+                if (!ReferenceEquals(_activeStream, stream)) break; // this session is over
 
                 try
                 {
@@ -420,6 +435,7 @@ public sealed class RemotePeerTransport(
         catch (OperationCanceledException)
         {
             reason = "Session terminated";
+            lost = false;
         }
         catch (Exception ex)
         {
@@ -428,7 +444,7 @@ public sealed class RemotePeerTransport(
         }
         finally
         {
-            CleanupActiveSession(reason);
+            CleanupActiveSession(reason, stream, lost);
         }
     }
 
@@ -436,6 +452,12 @@ public sealed class RemotePeerTransport(
     ISessionManager ISessionFrameSink.Sessions => sessionManager;
     ISecurityService ISessionFrameSink.Security => securityService;
     void ISessionFrameSink.RaiseScreenFrame(byte[] p) => ScreenFrameReceived?.Invoke(this, p);
+    void ISessionFrameSink.RaiseScreenTiles(byte[] p) => ScreenTilesReceived?.Invoke(this, p);
+    void ISessionFrameSink.RaiseCursorShape(byte shape) => CursorShapeReceived?.Invoke(this, shape);
+    void ISessionFrameSink.RaisePeerFeatures(PeerFeature f) => PeerFeaturesReceived?.Invoke(this, f);
+    void ISessionFrameSink.RaiseCopiedFiles(CopiedFilesPayload c) => CopiedFilesReceived?.Invoke(this, c);
+    void ISessionFrameSink.RaiseCopiedFilesRequest(bool start) => CopiedFilesRequested?.Invoke(this, start);
+    void ISessionFrameSink.RaiseFilesReady(FileDecisionPayload r) => FilesReadyReceived?.Invoke(this, r);
     void ISessionFrameSink.RaiseMonitorList(byte[] p) => MonitorListPayloadReceived?.Invoke(this, p);
     void ISessionFrameSink.RaiseInput(byte[] p) => InputCommandPayloadReceived?.Invoke(this, p);
     void ISessionFrameSink.RaiseSelectMonitor(int i) => SelectMonitorRequested?.Invoke(this, i);
@@ -485,40 +507,67 @@ public sealed class RemotePeerTransport(
 
     public async Task DisconnectAsync(string reason = "Disconnected by user")
     {
+        // End first, say goodbye second: "End" must work at once, also when the other PC no longer reads.
+        if (Detach(null) is not { } old) return;
+        EndSession(reason, lost: false);
         try
         {
-            if (_activeStream is not null)
-            {
-                await SendRawAsync(WireMessageType.Disconnect, Encoding.UTF8.GetBytes(reason)).ConfigureAwait(false);
-            }
+            using var limit = new CancellationTokenSource(TimeSpan.FromMilliseconds(700));
+            await _writeLock.WaitAsync(limit.Token).ConfigureAwait(false);
+            try { await WireFraming.WriteFrameAsync(old.Stream, WireMessageType.Disconnect, Encoding.UTF8.GetBytes(reason), limit.Token).ConfigureAwait(false); }
+            finally { _writeLock.Release(); }
         }
-        catch
+        catch (Exception ex) when (ex is IOException or OperationCanceledException or ObjectDisposedException or InvalidOperationException)
         {
-            // Ignore send errors during disconnect
+            logger.LogDebug("Goodbye not delivered: {Message}", ex.Message);
         }
-
-        CleanupActiveSession(reason);
+        Close(old);
     }
 
-    private void CleanupActiveSession(string reason)
+    public void Drop(string reason) => CleanupActiveSession(reason, null, lost: true);
+
+    public bool ConnectionLost { get; private set; }
+
+    private readonly Lock _sessionLock = new();
+
+    private sealed record ActiveConnection(SslStream Stream, TcpClient? Client, CancellationTokenSource? Cts);
+
+    /// <summary>Takes the connection out of use. With <paramref name="only"/>: only if that is still the active one.</summary>
+    private ActiveConnection? Detach(SslStream? only)
     {
-        _sessionCts?.Cancel();
-        _sessionCts?.Dispose();
-        _sessionCts = null;
-
-        var hadStream = _activeStream is not null;
-        try { _activeStream?.Dispose(); } catch { /* ignore */ }
-        try { _activeClient?.Dispose(); } catch { /* ignore */ }
-
-        _activeStream = null;
-        _activeClient = null;
-
-        // Only end the session if this transport owned it (another transport may hold the slot).
-        if (hadStream && (sessionManager.CurrentSession is not null || sessionManager.State != ConnectionState.Idle))
+        lock (_sessionLock)
         {
-            sessionManager.EndSession(reason);
-            SessionDisconnected?.Invoke(this, reason);
+            if (_activeStream is not { } stream || (only is not null && !ReferenceEquals(only, stream))) return null;
+            var old = new ActiveConnection(stream, _activeClient, _sessionCts);
+            _activeStream = null;
+            _activeClient = null;
+            _sessionCts = null;
+            return old;
         }
+    }
+
+    private static void Close(ActiveConnection old)
+    {
+        try { old.Cts?.Cancel(); } catch (ObjectDisposedException) { /* already closed */ }
+        old.Cts?.Dispose();
+        try { old.Stream.Dispose(); } catch { /* ignore */ }
+        try { old.Client?.Dispose(); } catch { /* ignore */ }
+    }
+
+    private void EndSession(string reason, bool lost)
+    {
+        if (sessionManager.CurrentSession is null && sessionManager.State == ConnectionState.Idle) return;
+        ConnectionLost = lost;
+        sessionManager.EndSession(reason);
+        SessionDisconnected?.Invoke(this, reason);
+    }
+
+    /// <summary>The read loop of an earlier session passes its own stream, so that it can never end a newer session.</summary>
+    private void CleanupActiveSession(string reason, SslStream? only = null, bool lost = false)
+    {
+        if (Detach(only) is not { } old) return; // another transport may hold the session
+        Close(old);
+        EndSession(reason, lost);
     }
 
     private static SessionApprovalResult Fail(string reason) => new(false, SessionPermissions.None, null, reason);

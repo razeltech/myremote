@@ -1,5 +1,52 @@
 # Changelog
 
+## [1.1.0] - 2026-12-16 — Smoother, more reliable, both directions
+Works with 1.0.0 on the other PC. The new features need 1.1.0 on both.
+
+### Connections
+- **Fixed: after changing the network (Wi-Fi, hotspot, cable) the PC stayed offline until MyRemote was restarted.** It
+  now goes online again by itself within a few seconds, also when the network went away without notice.
+- **Fixed: the other PC answered, but no connection was made.** Some internet providers move a PC to another public port
+  when the other PC's packet arrives first. Each PC now opens its own side of the path before the other one starts
+  sending, and makes further attempts on new ports.
+- **Mobile hotspot to normal Wi-Fi** has a better chance: when one network uses another port for every connection, the
+  other PC opens the small range of ports around it. Two such networks together still need a relay.
+- **Reconnects by itself after a lost connection.** The viewer stays open and continues for up to two minutes, on the
+  local network or over the internet. The helped person does not click Accept again; their session panel shows who may
+  come back and for how long, and **End session**, closing the panel or Ctrl+Alt+F12 stops it. Only the same verified
+  device can continue, with at most the permissions it had. A session that somebody ended is never continued.
+- The "could not connect" message says which network is in the way, when that can be measured.
+
+### Both directions at once
+- **Somebody can connect to your PC while you are connected to another one.** Each session has its own permissions.
+- While somebody is connected to your PC, the window showing the other PC is left out of what they see, and they cannot
+  operate it.
+
+### Smoother
+- **Only the parts of the screen that change are sent**, instead of the whole screen every time. Typing shows up much
+  sooner on slow connections, and text is sent at full size. Large changes arrive quickly in lower quality and turn
+  sharp a moment later.
+- Mouse, keyboard and picture no longer wait behind a long queue of picture or file data.
+- The pointer shows the shape it has on the remote PC (text, hand, resize).
+
+### Copy and paste of files and folders
+- **To the remote PC:** copy files here, press Ctrl+V there. Or drag them onto the picture.
+- **From the remote PC:** copy files there, choose **Copy to this PC**, then paste.
+- The person being helped is asked before files enter or leave their PC: decline, allow once, or allow for this session.
+- **Send files** takes several files at once.
+
+### Also fixed
+- Ending a session over the internet could look like a lost connection on the other PC. The reason now arrives.
+- The list of screens could get lost at the start: no screen picker, and wrong mouse positions with several screens.
+- On a local network, the rest of an old connection could end a session that had just started.
+- **End** could hang for a while when the connection was already dead; a dead connection is noticed after 15 seconds.
+- Letting go of the mouse outside the picture, or losing the connection in the middle of a drag or shortcut, left the
+  button or key pressed on the remote PC.
+- The last mouse position could be lost, so the pointer stopped next to the target.
+- Copied text could be sent back to the PC it came from.
+- Picture settings of one helper were kept for the next one.
+- A half-received file stayed on disk when the session ended.
+
 ## [1.0.0] - 2026-11-30 — First public release
 Wire protocol v6. Both PCs must run the same version.
 

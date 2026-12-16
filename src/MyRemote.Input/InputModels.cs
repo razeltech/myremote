@@ -34,6 +34,9 @@ public interface IInputInjector
 {
     bool TryInject(RemoteInputEvent inputEvent, string? sessionToken);
 
+    /// <summary>Lets go of every key and button the technician still holds (session ended or control was taken away).</summary>
+    void ReleaseAll();
+
     /// <summary>Screen position of the last injected mouse event (null before any). Used to tell whether the
     /// pointer was last moved by the technician or by the local user.</summary>
     (int X, int Y)? LastInjectedPosition { get; }

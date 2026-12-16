@@ -12,6 +12,9 @@ using MyRemote.ScreenCapture;
 
 namespace MyRemote.Desktop.Services;
 
+/// <summary>A transport with a running session, or the reason why there is none.</summary>
+internal sealed record ReconnectResult(IPeerTransport? Transport, string Path, string? Error);
+
 /// <summary>
 /// Coordinates LAN discovery, LAN TLS & Internet WebRTC sessions, screen streaming, input injection, clipboard,
 /// chat and file transfer. Host-side streaming is driven by <see cref="ISessionManager.SessionChanged"/>, so it
@@ -20,7 +23,6 @@ namespace MyRemote.Desktop.Services;
 public sealed class RemoteSessionCoordinator : IDisposable
 {
     private const int MaxClipboardChars = 256 * 1024;
-    private static readonly TimeSpan MaxCongestionStall = TimeSpan.FromSeconds(2);
 
     private readonly LanDiscoveryService _discovery;
     private readonly RemotePeerTransport _lanTransport;
@@ -35,7 +37,26 @@ public sealed class RemoteSessionCoordinator : IDisposable
 
     private readonly VoiceAudioService _hostVoiceAudio = new();
     private static readonly TimeSpan HeartbeatInterval = TimeSpan.FromSeconds(5);
-    private static readonly TimeSpan PeerSilenceLimit = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan PeerSilenceLimit = TimeSpan.FromSeconds(15);
+
+    internal const string ResumeRefused = "The remote PC no longer waits for this session.";
+    private readonly SessionResume _resume = new();
+    private RemoteSession? _lastSession; // with its newest permissions; survives the end of the session for a moment
+    private DeviceIdentity? _identity;
+    private (string DeviceId, string Ip, int Port)? _lanTarget;
+
+    /// <summary>Automatic tests have no session panel; the app never continues a session without one.</summary>
+    internal bool TestWithoutPanel { get; init; }
+
+    /// <summary>Automatic tests: what <see cref="StartNode"/> and a first connection would have set, without starting them.</summary>
+    internal void TestPrepare(DeviceIdentity identity, (string DeviceId, string Ip, int Port)? lanTarget)
+    {
+        _identity = identity;
+        _lanTarget = lanTarget;
+    }
+
+    /// <summary>Technician's side: the screens of the remote PC, as sent at the start of the current session.</summary>
+    public byte[]? RemoteMonitorList { get; private set; }
     private System.Threading.Timer? _heartbeatTimer;
     private DateTime _sessionStartedUtc;
     private SessionPermissions _hostOriginalGrant;
@@ -53,7 +74,7 @@ public sealed class RemoteSessionCoordinator : IDisposable
     private volatile int _jpegQuality = 75;
     private double _scale = 0.85;
     private long? _activeHistoryRowId;
-    private int _fileOfferPending; // only one file prompt at a time (a controller cannot spam dialogs)
+    private readonly FilePasteService _filePaste;
 
     public RemoteSessionCoordinator(
         LanDiscoveryService discovery,
@@ -77,6 +98,7 @@ public sealed class RemoteSessionCoordinator : IDisposable
         _sessionManager = sessionManager;
         _historyRepository = historyRepository;
         _logger = logger;
+        _filePaste = new FilePasteService(fileTransfer, sessionManager, securityService, logger);
 
         WireTransportEvents(_lanTransport);
         WireTransportEvents(_webRtcTransport);
@@ -90,11 +112,35 @@ public sealed class RemoteSessionCoordinator : IDisposable
         _webRtcTransport.SecurityAlert += (_, msg) => SecurityAlert?.Invoke(this, msg);
     }
 
+    // ── Both directions at once ──
+    private RemoteSessionCoordinator? _outgoing;
+    private RemoteSessionCoordinator? _incoming;
+
+    /// <summary>
+    /// Sessions this PC starts run in <paramref name="outgoing"/>, with their own state, so that somebody can connect to
+    /// this PC meanwhile. Nothing of one session (permissions, token, files, reconnect) is shared with the other.
+    /// </summary>
+    public void UseForOutgoing(RemoteSessionCoordinator outgoing)
+    {
+        _outgoing = outgoing;
+        outgoing._incoming = this;
+        _webRtcTransport.ShareSignalingWith(outgoing._webRtcTransport);
+        outgoing._lanTransport.SecurityAlert += (_, msg) => SecurityAlert?.Invoke(this, msg);
+        outgoing._webRtcTransport.SecurityAlert += (_, msg) => SecurityAlert?.Invoke(this, msg);
+        outgoing.ThumbnailUpdated += (_, id) => ThumbnailUpdated?.Invoke(this, id);
+    }
+
+    /// <summary>State of the sessions this PC starts.</summary>
+    public ISessionManager OutgoingSessions => (_outgoing ?? this)._sessionManager;
+
+    private bool IsConnectedTo(string? deviceId) => deviceId is not null && _sessionManager.CurrentSession?.RemoteDeviceId == deviceId;
+    private const string AlreadyConnectedHere = "That PC is connected to this PC right now. End that session first.";
+
     /// <summary>Raised (background thread) when a connection was blocked for a security reason.</summary>
     public event EventHandler<string>? SecurityAlert;
 
     public bool IsInternetSignalingReady => _webRtcTransport.IsSignalingConnected;
-    public bool LastLanAttemptUnreachable => _lanTransport.LastFailureUnreachable;
+    public bool LastLanAttemptUnreachable => (_outgoing ?? this)._lanTransport.LastFailureUnreachable;
     public string? InternetSignalingError => _webRtcTransport.LastSignalingError;
     public bool HasTurnRelay => _webRtcTransport.HasTurnRelay;
 
@@ -112,6 +158,7 @@ public sealed class RemoteSessionCoordinator : IDisposable
 
     private void WireTransportEvents(IPeerTransport t)
     {
+        _filePaste.Attach(t);
         t.InputCommandPayloadReceived += OnInputPayloadReceived;
         t.SelectMonitorRequested += (_, idx) => _activeMonitorIndex = idx;
         t.QualitySettingsReceived += (_, q) =>
@@ -119,6 +166,13 @@ public sealed class RemoteSessionCoordinator : IDisposable
             _targetFps = Math.Clamp(q.TargetFps, 5, 60);
             _jpegQuality = Math.Clamp(q.JpegQuality, 20, 95);
             _scale = Math.Clamp(q.Scale, 0.25, 1.0);
+
+            // Newer programs say what they understand. Answer once, so that they know the same about this PC.
+            if (q.Features != PeerFeature.None && _sessionManager.CurrentSession is { IsHost: true } s && _peerFeatures?.Item1 != s.SessionId)
+            {
+                _peerFeatures = Tuple.Create(s.SessionId, q.Features);
+                _ = t.SendTokenJsonAsync(WireMessageType.PeerFeatures, PeerFeature.All);
+            }
         };
         t.ClipboardTextReceived += (_, text) =>
         {
@@ -139,7 +193,7 @@ public sealed class RemoteSessionCoordinator : IDisposable
         };
         t.FileOfferPayloadReceived += (_, payload) => OnFileOfferReceived(t, payload);
         t.FileChunkReceived += OnFileChunkReceived;
-        t.FileCompleteReceived += OnFileCompleteReceived;
+        t.FileCompleteReceived += (_, id) => OnFileCompleteReceived(t, id);
         t.VoiceAudioReceived += (_, pcm) =>
         {
             if (_sessionManager.CurrentSession is { IsHost: true } && _sessionManager.HasPermission(SessionPermissions.VoiceChat))
@@ -149,6 +203,7 @@ public sealed class RemoteSessionCoordinator : IDisposable
             }
         };
         t.SessionDisconnected += OnSessionDisconnected;
+        t.MonitorListPayloadReceived += (_, list) => RemoteMonitorList = list;
         t.ControlRequested += (_, _) => OnPermissionsRequested(t, SessionPermissions.MouseInput | SessionPermissions.KeyboardInput);
         t.PermissionsRequested += (_, wanted) => OnPermissionsRequested(t, wanted);
         t.WallpaperReceived += (_, jpeg) =>
@@ -170,11 +225,16 @@ public sealed class RemoteSessionCoordinator : IDisposable
     public void StartNode(DeviceIdentity identity, AppSettings settings)
     {
         _settings = settings;
+        _identity = identity;
         _targetFps = settings.TargetFps;
         _jpegQuality = settings.JpegQuality;
 
         _clipboardMonitor ??= new ClipboardMonitor();
         _clipboardMonitor.TextCopied += OnLocalClipboardText;
+        _clipboardMonitor.FilesChanged += OnLocalFilesCopied;
+        _filePaste.Clipboard = _clipboardMonitor;
+        _ = Task.Run(FilePasteService.CleanOldPastes);
+        _outgoing?.StartOutgoing(identity, settings, _clipboardMonitor);
 
         // Wi-Fi → hotspot etc.: re-register with the signaling server right away (debounced).
         System.Net.NetworkInformation.NetworkChange.NetworkAddressChanged += (_, _) =>
@@ -229,9 +289,19 @@ public sealed class RemoteSessionCoordinator : IDisposable
         }
     }
 
+    private void StartOutgoing(DeviceIdentity identity, AppSettings settings, ClipboardMonitor clipboard)
+    {
+        _identity = identity;
+        _settings = settings;
+        _clipboardMonitor = clipboard;
+        _filePaste.Clipboard = clipboard;
+        clipboard.TextCopied += OnLocalClipboardText; // only what the user copies here, never what came from another PC
+    }
+
     public void UpdateLiveSettings(DeviceIdentity identity, AppSettings settings)
     {
         _settings = settings;
+        if (_outgoing is { } outgoing) outgoing._settings = settings;
         _targetFps = Math.Clamp(settings.TargetFps, 5, 60);
         _jpegQuality = Math.Clamp(settings.JpegQuality, 20, 95);
 
@@ -291,6 +361,26 @@ public sealed class RemoteSessionCoordinator : IDisposable
 
     private async Task<SessionApprovalResult> HandleIncomingApprovalAsync(SessionRequest request, CancellationToken ct)
     {
+        if (_outgoing?.IsConnectedTo(request.RequesterDeviceId) == true)
+        {
+            _logger.LogInformation("Declined {Requester}: this PC is connected to it", request.RequesterDeviceId);
+            return new SessionApprovalResult(false, SessionPermissions.None, null, "The remote PC is connected to this PC right now.");
+        }
+
+        var (answer, permissions) = _resume.Decide(request, DateTime.UtcNow);
+        switch (answer)
+        {
+            case ResumeAnswer.Continue:
+                _logger.LogInformation("{Requester} is back after a lost connection; continuing the accepted session", request.RequesterDeviceId);
+                return new SessionApprovalResult(true, permissions, _securityService.GenerateSessionToken(), null);
+            case ResumeAnswer.RefuseResume:
+                _logger.LogInformation("{Requester} tried to continue a session that is over", request.RequesterDeviceId);
+                return new SessionApprovalResult(false, SessionPermissions.None, null, ResumeRefused);
+            case ResumeAnswer.RefuseBusy:
+                _logger.LogInformation("Declined {Requester}: waiting for another PC to reconnect", request.RequesterDeviceId);
+                return new SessionApprovalResult(false, SessionPermissions.None, null, "The remote PC is in another session right now. Please try again in a few minutes.");
+        }
+
         var dispatcher = Application.Current?.Dispatcher;
         if (dispatcher is null)
         {
@@ -342,7 +432,7 @@ public sealed class RemoteSessionCoordinator : IDisposable
         {
             if (_sessionManager.CurrentSession is not { IsHost: true } && acceptedPanel is not null)
             {
-                dispatcher.BeginInvoke(() => acceptedPanel.SetEnded("The other PC left before the session started."));
+                dispatcher.BeginInvoke(() => acceptedPanel.EndIfNeverConnected("The other PC left before the session started."));
             }
         }, TaskScheduler.Default);
 
@@ -368,7 +458,9 @@ public sealed class RemoteSessionCoordinator : IDisposable
         panel.Closed += (_, _) =>
         {
             Interlocked.Exchange(ref _controlPromptOpen, 0);
-            if (ReferenceEquals(_hostPanel, panel)) _hostPanel = null;
+            if (!ReferenceEquals(_hostPanel, panel)) return;
+            _hostPanel = null;
+            _resume.Close(); // no waiting that the user cannot see
         };
     }
 
@@ -383,12 +475,25 @@ public sealed class RemoteSessionCoordinator : IDisposable
 
     private async void OnSessionChanged(object? sender, RemoteSession? session)
     {
+        if (session is not null) _lastSession = session;
         if (session is null || session.SessionId == _currentSessionId) return; // end, or permission update
         _currentSessionId = session.SessionId;
         StartHeartbeat(session);
 
         if (!session.IsHost) return;
+        if (!_resume.OnSessionStarted(session.RemoteDeviceId))
+        {
+            _logger.LogInformation("The user stopped waiting while the other PC was coming back");
+            await DisconnectAsync("Ended by the user of the remote PC").ConfigureAwait(false);
+            return;
+        }
         _hostOriginalGrant = session.GrantedPermissions;
+        if (_peerFeatures?.Item1 != session.SessionId)
+        {
+            // Not the picture settings the previous technician chose.
+            _jpegQuality = Math.Clamp(_settings.JpegQuality, 20, 95);
+            _scale = 0.85;
+        }
 
         try
         {
@@ -411,6 +516,7 @@ public sealed class RemoteSessionCoordinator : IDisposable
     private async Task StartHostStreamingAsync(IPeerTransport transport, string sessionId)
     {
         _activeMonitorIndex = 0;
+        SessionViewerWindow.HideFromCapture(true); // the PC being helped from here is nobody else's business
         var monitors = _captureService.GetMonitors();
         await transport.SendRawAsync(WireMessageType.MonitorList, JsonSerializer.SerializeToUtf8Bytes(monitors)).ConfigureAwait(false);
 
@@ -426,80 +532,107 @@ public sealed class RemoteSessionCoordinator : IDisposable
         _streamCts = cts;
         var ct = cts.Token;
 
-        _ = Task.Run(async () =>
+        _ = Task.Run(() => StreamAsync(transport, sessionId, ct), ct);
+    }
+
+    /// <summary>What the technician's program can do; only counts for the session in which it was announced.</summary>
+    private volatile Tuple<string, PeerFeature>? _peerFeatures;
+
+    private bool PeerSupports(PeerFeature feature) =>
+        _peerFeatures is { } f && f.Item1 == _sessionManager.CurrentSession?.SessionId && f.Item2.HasFlag(feature);
+
+    private async Task StreamAsync(IPeerTransport transport, string sessionId, CancellationToken ct)
+    {
+        long waits = 0, updates = 0, bytes = 0;
+        try
         {
-            var congestedSince = (DateTime?)null;
-            long skipped = 0;
+            using var grabber = new ScreenGrabber();
+            var frame = new RawFrame();
+            var encoder = new ScreenTileEncoder();
+            IReadOnlyList<MonitorDescriptor> monitors = [];
+            long monitorsAt = 0;
+            int shownMonitor = -1;
+            RemoteCursorShape? sentCursor = null;
 
-            // Adaptive quality: when the link keeps backing up, send smaller frames; recover when it is clear again.
-            (int Quality, double Scale)[] steps = [(0, 1.0), (-15, 0.85), (-25, 0.7), (-35, 0.55)];
-            int level = 0;
-            var windowStart = DateTime.UtcNow;
-            int windowSkips = 0, calmWindows = 0;
-            try
+            while (!ct.IsCancellationRequested && transport.IsSessionActive && _sessionManager.CurrentSession?.SessionId == sessionId)
             {
-                while (!ct.IsCancellationRequested && transport.IsSessionActive && _sessionManager.CurrentSession?.SessionId == sessionId)
+                long started = Environment.TickCount64;
+
+                // Nothing is queued up while the link is busy; afterwards the newest picture is sent.
+                if (transport.IsCongested)
                 {
-                    var sw = System.Diagnostics.Stopwatch.StartNew();
-
-                    // "Latest frame wins": while the link is backed up, don't queue more frames; send a fresh one later.
-                    if (transport.IsCongested)
-                    {
-                        congestedSince ??= DateTime.UtcNow;
-                        if (DateTime.UtcNow - congestedSince < MaxCongestionStall)
-                        {
-                            skipped++;
-                            windowSkips++;
-                            await Task.Delay(10, ct).ConfigureAwait(false);
-                            continue;
-                        }
-                    }
-                    congestedSince = null;
-
-                    if (DateTime.UtcNow - windowStart >= TimeSpan.FromSeconds(2))
-                    {
-                        // ≥ 60 waits of 10 ms in 2 s = congested ≥ 30% of the time.
-                        if (windowSkips >= 60 && level < steps.Length - 1)
-                        {
-                            level++;
-                            calmWindows = 0;
-                            _logger.LogInformation("Slow connection: lowering stream quality to level {Level}", level);
-                        }
-                        else if (windowSkips <= 10 && level > 0 && ++calmWindows >= 3)
-                        {
-                            level--;
-                            calmWindows = 0;
-                            _logger.LogInformation("Connection recovered: raising stream quality to level {Level}", level);
-                        }
-                        windowStart = DateTime.UtcNow;
-                        windowSkips = 0;
-                    }
-
-                    if (_sessionManager.HasPermission(SessionPermissions.ViewScreen))
-                    {
-                        int quality = Math.Clamp(_jpegQuality + steps[level].Quality, 30, 95);
-                        double scale = Math.Clamp(_scale * steps[level].Scale, 0.3, 1.0);
-                        var frame = _captureService.CaptureMonitor(_activeMonitorIndex, quality, scale, _inputInjector.LastInjectedPosition);
-                        if (frame is not null)
-                        {
-                            await transport.SendRawAsync(WireMessageType.ScreenFrame, frame.JpegBytes, ct).ConfigureAwait(false);
-                        }
-                    }
-
-                    int delayMs = Math.Max(5, (1000 / Math.Clamp(_targetFps, 5, 60)) - (int)sw.ElapsedMilliseconds);
-                    await Task.Delay(delayMs, ct).ConfigureAwait(false);
+                    waits++;
+                    await Task.Delay(5, ct).ConfigureAwait(false);
+                    continue;
                 }
+
+                if (_sessionManager.HasPermission(SessionPermissions.ViewScreen))
+                {
+                    if (PeerSupports(PeerFeature.ScreenTiles))
+                    {
+                        if (monitors.Count == 0 || started - monitorsAt > 2000)
+                        {
+                            monitors = _captureService.GetMonitors();
+                            monitorsAt = started;
+                        }
+                        int index = _activeMonitorIndex;
+                        var monitor = index >= 0 && index < monitors.Count ? monitors[index] : monitors.FirstOrDefault(m => m.IsPrimary) ?? monitors.FirstOrDefault();
+                        if (monitor is not null)
+                        {
+                            if (shownMonitor != monitor.Index) { encoder.Reset(); shownMonitor = monitor.Index; }
+                            if (grabber.Grab(monitor, TileScale(monitor), frame, () => _inputInjector.LastInjectedPosition))
+                            {
+                                int quality = Math.Clamp(_jpegQuality, 35, 85);
+                                var update = encoder.Next(frame, quality, Math.Min(92, quality + 20), transport.FrameBudgetBytes, DateTime.UtcNow);
+                                if (update is not null)
+                                {
+                                    var message = ScreenTileCodec.Write(update);
+                                    updates++;
+                                    bytes += message.Length;
+                                    await transport.SendRawAsync(WireMessageType.ScreenTiles, message, ct).ConfigureAwait(false);
+                                }
+                            }
+                            var cursor = ScreenGrabber.CurrentCursor();
+                            if (cursor != sentCursor)
+                            {
+                                sentCursor = cursor;
+                                await transport.SendRawAsync(WireMessageType.CursorShape, new[] { (byte)cursor }, ct).ConfigureAwait(false);
+                            }
+                        }
+                    }
+                    else
+                    {
+                        // MyRemote 1.0 on the technician's PC: whole pictures.
+                        var whole = _captureService.CaptureMonitor(_activeMonitorIndex, Math.Clamp(_jpegQuality - 15, 30, 95), _scale, _inputInjector.LastInjectedPosition);
+                        if (whole is not null)
+                        {
+                            updates++;
+                            bytes += whole.JpegBytes.Length;
+                            await transport.SendRawAsync(WireMessageType.ScreenFrame, whole.JpegBytes, ct).ConfigureAwait(false);
+                        }
+                    }
+                }
+
+                int delayMs = Math.Max(2, (1000 / Math.Clamp(_targetFps, 5, 60)) - (int)(Environment.TickCount64 - started));
+                await Task.Delay(delayMs, ct).ConfigureAwait(false);
             }
-            catch (OperationCanceledException) { /* session ended */ }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex, "Host streaming loop stopped unexpectedly");
-            }
-            finally
-            {
-                _logger.LogInformation("Host streaming stopped (frames skipped for congestion: {Skipped})", skipped);
-            }
-        }, ct);
+        }
+        catch (OperationCanceledException) { /* session ended */ }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Host streaming loop stopped unexpectedly");
+        }
+        finally
+        {
+            _logger.LogInformation("Host streaming stopped: {Updates} updates, {Kb:N0} KB, waited {Waits} times for the connection", updates, bytes / 1024, waits);
+        }
+    }
+
+    /// <summary>Text stays readable only at full size, so the picture is reduced just for very large screens or "Fastest".</summary>
+    private double TileScale(MonitorDescriptor monitor)
+    {
+        if (_scale >= 0.99) return 1.0;
+        return _scale >= 0.8 ? Math.Min(1.0, 2560.0 / monitor.Width) : _scale;
     }
 
     // ───────────────────────────── Controller connect ─────────────────────────────
@@ -513,6 +646,12 @@ public sealed class RemoteSessionCoordinator : IDisposable
         string? expectedDeviceId = null,
         CancellationToken cancellationToken = default)
     {
+        if (IsConnectedTo(expectedDeviceId) && _outgoing is not null) return new SessionApprovalResult(false, SessionPermissions.None, null, AlreadyConnectedHere);
+        if (_outgoing is { } outgoing)
+        {
+            return await outgoing.ConnectToPeerAsync(localIdentity, localDisplayName, hostIp, port, remoteLabel, expectedDeviceId, cancellationToken).ConfigureAwait(false);
+        }
+
         var result = await _lanTransport.ConnectAsync(
             localIdentity,
             localDisplayName,
@@ -525,6 +664,7 @@ public sealed class RemoteSessionCoordinator : IDisposable
         if (result.Approved)
         {
             var remoteId = _sessionManager.CurrentSession?.RemoteDeviceId ?? hostIp;
+            _lanTarget = (remoteId, hostIp, port);
             _activeHistoryRowId = await _historyRepository.RecordStartAsync(new SessionHistoryEntry(
                 0, remoteId, remoteLabel, false, TransportMode.LanDirect, DateTimeOffset.UtcNow, null, "Active")).ConfigureAwait(false);
 
@@ -540,6 +680,12 @@ public sealed class RemoteSessionCoordinator : IDisposable
         string targetDeviceId,
         CancellationToken cancellationToken = default)
     {
+        if (_outgoing is { } outgoing)
+        {
+            if (IsConnectedTo(targetDeviceId)) return new SessionApprovalResult(false, SessionPermissions.None, null, AlreadyConnectedHere);
+            return await outgoing.ConnectInternetByDeviceIdAsync(localIdentity, localDisplayName, targetDeviceId, cancellationToken).ConfigureAwait(false);
+        }
+
         var result = await _webRtcTransport.ConnectAsync(
             localIdentity,
             localDisplayName,
@@ -558,11 +704,75 @@ public sealed class RemoteSessionCoordinator : IDisposable
         return result;
     }
 
+    /// <summary>
+    /// Technician's side, after a lost connection: tries for two minutes to reach the same PC again, on the local
+    /// network or over the internet, whichever works now. The other PC lets only this device back in, and only while
+    /// its user has not ended the session.
+    /// </summary>
+    internal async Task<ReconnectResult> ReconnectAsync(string deviceId, CancellationToken ct)
+    {
+        if (_identity is not { } identity) return new ReconnectResult(null, "", "The connection was lost.");
+        var giveUp = DateTime.UtcNow + SessionResume.Window;
+        int refused = 0;
+        string error = "The connection was lost and the other PC could not be reached again.";
+        _logger.LogInformation("Connection to {DeviceId} lost; trying to reconnect", deviceId);
+        try
+        {
+            for (int attempt = 1; DateTime.UtcNow < giveUp; attempt++)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(Math.Min(attempt * 2 - 1, 8)), ct).ConfigureAwait(false);
+                if (_sessionManager.CurrentSession is not null) return new ReconnectResult(null, "", "Another session was started.");
+                if (_sessionManager.State != ConnectionState.Idle) continue;
+
+                var (result, transport, path) = await TryOnceAsync().ConfigureAwait(false);
+                if (result.Approved)
+                {
+                    if (ct.IsCancellationRequested)
+                    {
+                        await transport.DisconnectAsync("Disconnected by controller").ConfigureAwait(false);
+                        break;
+                    }
+                    _logger.LogInformation("Reconnected to {DeviceId} in attempt {Attempt}", deviceId, attempt);
+                    _activeHistoryRowId = await _historyRepository.RecordStartAsync(new SessionHistoryEntry(
+                        0, deviceId, deviceId, false, _sessionManager.CurrentSession?.Transport ?? TransportMode.InternetDirect, DateTimeOffset.UtcNow, null, "Active"), CancellationToken.None).ConfigureAwait(false);
+                    return new ReconnectResult(transport, path, null);
+                }
+                _logger.LogInformation("Reconnect attempt {Attempt} failed: {Reason}", attempt, result.Reason);
+                // Once may be too early (the other PC is just noticing the loss); twice is an answer.
+                if (result.Reason == ResumeRefused && ++refused == 2) return new ReconnectResult(null, "", "The session was ended on the remote PC.");
+
+                async Task<(SessionApprovalResult, IPeerTransport, string)> TryOnceAsync()
+                {
+                    var found = _discovery.CurrentPeers.FirstOrDefault(p => p.DeviceId == deviceId);
+                    (string Ip, int Port)? lan = found is not null ? (found.IpAddress, found.Port)
+                        : _lanTarget is { } last && last.DeviceId == deviceId ? (last.Ip, last.Port) : null;
+                    if (lan is { } address)
+                    {
+                        var direct = await _lanTransport.ConnectAsync(identity, _settings.DisplayName, address.Ip, address.Port,
+                            SessionPermissions.AllControl, ct, deviceId, resume: true).ConfigureAwait(false);
+                        if (direct.Approved || ct.IsCancellationRequested || !_lanTransport.LastFailureUnreachable || !_webRtcTransport.IsSignalingConnected)
+                            return (direct, _lanTransport, $"Local network · {address.Ip}");
+                    }
+
+                    // Short at first: the other PC ignores new connections until it has noticed the loss itself.
+                    using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    limit.CancelAfter(TimeSpan.FromSeconds(attempt == 1 ? 12 : 35));
+                    var internet = await _webRtcTransport.ConnectAsync(identity, _settings.DisplayName, deviceId,
+                        SessionPermissions.AllControl, limit.Token, resume: true).ConfigureAwait(false);
+                    return (internet, _webRtcTransport, _webRtcTransport.ActivePath ?? "Internet");
+                }
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { error = "You stopped reconnecting."; }
+        catch (OperationCanceledException) { /* the last attempt ran out of time */ }
+        return new ReconnectResult(null, "", ct.IsCancellationRequested ? "You stopped reconnecting." : error);
+    }
+
     private async Task OpenViewerOrDisconnectAsync(IPeerTransport transport, string title, string pathLabel)
     {
         try
         {
-            Application.Current.Dispatcher.Invoke(() => new SessionViewerWindow(transport, _sessionManager, _fileTransfer, title, pathLabel, _settings).Show());
+            Application.Current.Dispatcher.Invoke(() => new SessionViewerWindow(transport, _sessionManager, _fileTransfer, title, pathLabel, _settings, _filePaste, this).Show());
             _logger.LogInformation("Viewer opened: {Title}", title);
         }
         catch (Exception ex)
@@ -575,8 +785,20 @@ public sealed class RemoteSessionCoordinator : IDisposable
 
     // ───────────────────────────── Host controls ─────────────────────────────
 
-    public Task DisconnectAsync(string reason = "Disconnected by host") =>
-        CurrentTransport?.DisconnectAsync(reason) ?? Task.CompletedTask;
+    /// <summary>
+    /// Ends the session of whoever is connected to this PC, or the waiting for a lost one. If there is neither, ends the
+    /// session this PC started.
+    /// </summary>
+    public Task DisconnectAsync(string reason = "Disconnected by host")
+    {
+        bool waiting = _resume.Close();
+        if (!waiting && _sessionManager.CurrentSession is null && _outgoing is { } outgoing) return outgoing.DisconnectAsync(reason);
+        if (waiting && _sessionManager.CurrentSession is null && _hostPanel is { } panel)
+        {
+            Application.Current?.Dispatcher.BeginInvoke(() => panel.SetEnded("You ended the session."));
+        }
+        return CurrentTransport?.DisconnectAsync(reason) ?? Task.CompletedTask;
+    }
 
     public Task RevokeInputAsync() =>
         _sessionManager.CurrentSession is { IsHost: true } s
@@ -601,6 +823,7 @@ public sealed class RemoteSessionCoordinator : IDisposable
         else updated &= ~SessionPermissions.KeyboardInput;
 
         _sessionManager.UpdatePermissions(updated);
+        if (!updated.HasFlag(SessionPermissions.MouseInput)) _inputInjector.ReleaseAll(); // no button or key may stay pressed
         await TransportFor(session).SendTokenJsonAsync(WireMessageType.PermissionUpdate, updated).ConfigureAwait(false);
         _logger.LogInformation("Permissions for {DeviceId} set to {Permissions}", session.RemoteDeviceId, updated);
         InputControlChanged?.Invoke(this, updated.HasFlag(SessionPermissions.MouseInput));
@@ -713,7 +936,7 @@ public sealed class RemoteSessionCoordinator : IDisposable
             if (DateTime.UtcNow - lastSeen > PeerSilenceLimit)
             {
                 _logger.LogWarning("No data from {DeviceId} for {Seconds:0} s; ending the session", session.RemoteDeviceId, (DateTime.UtcNow - lastSeen).TotalSeconds);
-                await transport.DisconnectAsync("Connection lost (the other PC stopped responding)").ConfigureAwait(false);
+                transport.Drop("Connection lost (the other PC stopped responding)");
                 return;
             }
 
@@ -739,6 +962,13 @@ public sealed class RemoteSessionCoordinator : IDisposable
         _ = transport.SendTokenJsonAsync(WireMessageType.ClipboardText, text);
     }
 
+    /// <summary>Helped PC: files were copied here (or something else was, then the list is empty).</summary>
+    private void OnLocalFilesCopied(IReadOnlyList<string> paths)
+    {
+        if (_sessionManager.CurrentSession is not { IsHost: true } || CurrentTransport is not { IsSessionActive: true } t) return;
+        if (_sessionManager.HasPermission(SessionPermissions.FileTransfer) && PeerSupports(PeerFeature.FilePaste)) _filePaste.OnCopiedHere(t, paths);
+    }
+
     // ───────────────────────────── Inbound handlers ─────────────────────────────
 
     private void OnInputPayloadReceived(object? sender, byte[] payload)
@@ -757,6 +987,12 @@ public sealed class RemoteSessionCoordinator : IDisposable
 
     private void OnFileOfferReceived(IPeerTransport transport, byte[] payload)
     {
+        if (_sessionManager.CurrentSession is { IsHost: false })
+        {
+            _filePaste.OnOfferFromHost(payload);
+            return;
+        }
+
         TokenEnvelope<FileOfferMetadata>? env;
         try { env = JsonSerializer.Deserialize<TokenEnvelope<FileOfferMetadata>>(payload); }
         catch (JsonException) { return; }
@@ -772,40 +1008,28 @@ public sealed class RemoteSessionCoordinator : IDisposable
             return;
         }
 
-        if (Interlocked.Exchange(ref _fileOfferPending, 1) == 1)
+        _ = offer.IsBundle ? _filePaste.ReceivePasteAsync(transport, offer) : ReceiveFileAsync(transport, offer);
+    }
+
+    /// <summary>A single file for Downloads\MyRemote. Asks without blocking the transport's receive thread.</summary>
+    private async Task ReceiveFileAsync(IPeerTransport transport, FileOfferMetadata offer)
+    {
+        bool accepted = false;
+        try
         {
-            _ = transport.SendTokenJsonAsync(WireMessageType.FileAccept, new FileDecisionPayload(offer.TransferId, false, "Another file offer is still waiting for an answer."));
-            return;
+            var name = FileBundle.SafePart(FileTransferService.SanitizeFileName(offer.FileName));
+            if (await _filePaste.AskAsync(leavingThisPc: false, $"{name}  ({FilePasteService.FormatSize(offer.TotalBytes)})\n\nIt is saved in Downloads\\MyRemote.").ConfigureAwait(false))
+            {
+                var folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads", "MyRemote");
+                accepted = _fileTransfer.BeginReceive(offer, folder);
+            }
         }
-
-        // Ask asynchronously: never block the transport's receive thread on a dialog.
-        Application.Current?.Dispatcher.BeginInvoke(() =>
+        catch (Exception ex)
         {
-            try
-            {
-            bool acceptFile = Dialogs.MrDialog.Confirm("Incoming file",
-                $"{session.RemoteDisplayName} wants to send you a file:\n\n{FileTransferService.SanitizeFileName(offer.FileName)}  ({offer.TotalBytes:N0} bytes)\n\nAccept it into Downloads\\MyRemote?",
-                yes: "Accept file", no: "Decline", topmost: true);
-
-            bool accepted = false;
-            if (acceptFile)
-            {
-                var recvDir = Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-                    "Downloads",
-                    "MyRemote");
-                try { accepted = _fileTransfer.BeginReceive(offer, recvDir); }
-                catch (Exception ex) { _logger.LogWarning(ex, "Could not prepare incoming file"); }
-            }
-
-            _ = transport.SendTokenJsonAsync(WireMessageType.FileAccept,
-                new FileDecisionPayload(offer.TransferId, accepted, accepted ? null : "Declined by the remote user."));
-            }
-            finally
-            {
-                Interlocked.Exchange(ref _fileOfferPending, 0);
-            }
-        });
+            _logger.LogWarning(ex, "Could not prepare incoming file");
+        }
+        await transport.SendTokenJsonAsync(WireMessageType.FileAccept,
+            new FileDecisionPayload(offer.TransferId, accepted, accepted ? null : "The remote user did not accept the file.")).ConfigureAwait(false);
     }
 
     private void OnFileChunkReceived(object? sender, FileChunkPayload chunk)
@@ -813,6 +1037,7 @@ public sealed class RemoteSessionCoordinator : IDisposable
         try
         {
             var progress = _fileTransfer.AppendChunk(chunk.TransferId, chunk.Data);
+            if (progress is not null) _filePaste.OnProgress(progress);
             if (progress is { IsCancelled: true })
             {
                 _logger.LogWarning("Incoming file {File} cancelled: {Error}", progress.FileName, progress.ErrorMessage);
@@ -825,13 +1050,24 @@ public sealed class RemoteSessionCoordinator : IDisposable
         }
     }
 
-    private async void OnFileCompleteReceived(object? sender, string transferId)
+    private async void OnFileCompleteReceived(IPeerTransport transport, string transferId)
     {
         try
         {
+            if (_filePaste.IsBundle(transferId))
+            {
+                await _filePaste.CompleteAsync(transport, transferId).ConfigureAwait(false);
+                return;
+            }
+            if (_sessionManager.CurrentSession is not { IsHost: true }) return;
+
             var result = await _fileTransfer.CompleteReceiveAsync(transferId).ConfigureAwait(false);
             Application.Current?.Dispatcher.BeginInvoke(() =>
             {
+                if (result.IsCompleted && _filePaste.AllowedIncomingForSession)
+                {
+                    return; // allowed for the whole session: no window for every file
+                }
                 if (result.IsCompleted)
                 {
                     Dialogs.MrDialog.Show("File received", $"'{result.FileName}' is in Downloads\\MyRemote (integrity verified).", Dialogs.DialogKind.Success);
@@ -850,14 +1086,37 @@ public sealed class RemoteSessionCoordinator : IDisposable
 
     private async void OnSessionDisconnected(object? sender, string reason)
     {
-        if (_hostPanel is { } endedPanel) Application.Current?.Dispatcher.BeginInvoke(() => endedPanel.SetEnded(reason));
+        var ended = _lastSession;
+        _lastSession = null;
+        RemoteMonitorList = null;
+        bool wait = sender is IPeerTransport { ConnectionLost: true } && ended is { IsHost: true } && (_hostPanel is not null || TestWithoutPanel) &&
+                    _peerFeatures is { } f && f.Item1 == ended.SessionId && f.Item2.HasFlag(PeerFeature.Resume);
+        if (wait)
+        {
+            _resume.Open(ended!, DateTime.UtcNow);
+            _logger.LogInformation("Connection to {DeviceId} lost; it may continue this session for {Minutes} minutes", ended!.RemoteDeviceId, SessionResume.Window.TotalMinutes);
+            _ = EndWaitingLaterAsync(_hostPanel);
+        }
+        // A refused or failed attempt while waiting (no session of its own) leaves the waiting as it is.
+        if (_hostPanel is { } endedPanel && (wait || !_resume.IsOpen))
+        {
+            var until = DateTime.UtcNow + SessionResume.Window;
+            Application.Current?.Dispatcher.BeginInvoke(() =>
+            {
+                if (wait) endedPanel.SetWaiting(until);
+                else endedPanel.SetEnded(reason);
+            });
+        }
         Interlocked.Exchange(ref _controlPromptOpen, 0); // an unanswered request must not block the next session
         _streamCts?.Cancel();
+        _inputInjector.ReleaseAll(); // a connection lost in the middle of a drag or shortcut must not leave it pressed
+        _filePaste.OnSessionEnded();
         _heartbeatTimer?.Dispose();
         _heartbeatTimer = null;
         _currentSessionId = null;
         _hostVoiceAudio.Stop();
         _hostVoiceAudio.IsMuted = true;
+        if (ended is { IsHost: true }) SessionViewerWindow.HideFromCapture(false);
         _logger.LogInformation("Session ended: {Reason}", reason);
         if (_activeHistoryRowId is long rowId)
         {
@@ -867,13 +1126,25 @@ public sealed class RemoteSessionCoordinator : IDisposable
         }
     }
 
+    private async Task EndWaitingLaterAsync(HostSessionWindow? panel)
+    {
+        await Task.Delay(SessionResume.Window).ConfigureAwait(false);
+        while (!_resume.CloseIfOver(DateTime.UtcNow)) await Task.Delay(500).ConfigureAwait(false);
+        if (panel is null || _sessionManager.CurrentSession is { IsHost: true }) return;
+        _ = Application.Current?.Dispatcher.BeginInvoke(() => panel.EndWaiting("The other PC did not come back."));
+    }
+
     public void Dispose()
     {
         _streamCts?.Cancel();
         _sessionManager.SessionChanged -= OnSessionChanged;
-        _clipboardMonitor?.Dispose();
+        _outgoing?.Dispose();
         _hostVoiceAudio.Dispose();
-        _discovery.Dispose();
+        if (_incoming is null) // otherwise they belong to the other coordinator
+        {
+            _clipboardMonitor?.Dispose();
+            _discovery.Dispose();
+        }
         _lanTransport.Dispose();
         _webRtcTransport.Dispose();
     }

@@ -146,7 +146,7 @@ public sealed class Win32ScreenCaptureService : IScreenCaptureService
     }
 
     /// <summary>GDI screen copies don't include the mouse pointer; draw it so the technician sees where it is.</summary>
-    private static void DrawCursor(IntPtr memDc, MonitorDescriptor target, (int X, int Y)? hideAt)
+    internal static void DrawCursor(IntPtr memDc, MonitorDescriptor target, (int X, int Y)? hideAt, double scale = 1.0)
     {
         var ci = new CursorInfo { cbSize = Marshal.SizeOf<CursorInfo>() };
         if (!GetCursorInfo(ref ci) || (ci.flags & CursorShowing) == 0 || ci.hCursor == IntPtr.Zero) return;
@@ -164,7 +164,27 @@ public sealed class Win32ScreenCaptureService : IScreenCaptureService
         int x = ci.ptScreenPos.X - target.Left - hotX;
         int y = ci.ptScreenPos.Y - target.Top - hotY;
         if (x < -64 || y < -64 || x > target.Width || y > target.Height) return; // pointer is on another monitor
+        if (scale < 1.0)
+        {
+            x = (int)Math.Round((ci.ptScreenPos.X - target.Left) * scale) - hotX;
+            y = (int)Math.Round((ci.ptScreenPos.Y - target.Top) * scale) - hotY;
+        }
         DrawIconEx(memDc, x, y, ci.hCursor, 0, 0, 0, IntPtr.Zero, DiNormal);
+    }
+
+    internal static bool TryGetCursorPosition(out (int X, int Y) position)
+    {
+        var ci = new CursorInfo { cbSize = Marshal.SizeOf<CursorInfo>() };
+        bool visible = GetCursorInfo(ref ci) && (ci.flags & CursorShowing) != 0;
+        position = (ci.ptScreenPos.X, ci.ptScreenPos.Y);
+        return visible;
+    }
+
+    internal static bool TryGetCursor(out IntPtr handle)
+    {
+        var ci = new CursorInfo { cbSize = Marshal.SizeOf<CursorInfo>() };
+        handle = GetCursorInfo(ref ci) && (ci.flags & CursorShowing) != 0 ? ci.hCursor : IntPtr.Zero;
+        return handle != IntPtr.Zero;
     }
 
     private const int CursorShowing = 0x00000001;

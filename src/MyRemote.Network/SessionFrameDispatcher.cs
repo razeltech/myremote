@@ -13,6 +13,14 @@ internal interface ISessionFrameSink
     ISessionManager Sessions { get; }
     ISecurityService Security { get; }
     void RaiseScreenFrame(byte[] payload);
+    void RaiseScreenTiles(byte[] payload);
+    void RaiseCursorShape(byte shape);
+    void RaisePeerFeatures(PeerFeature features);
+    void RaiseCopiedFiles(CopiedFilesPayload files);
+    void RaiseCopiedFilesRequest(bool start);
+    void RaiseFilesReady(FileDecisionPayload result);
+    /// <summary>Controller side: true only after the technician asked for the files copied on the host.</summary>
+    bool ExpectsFiles { get; }
     void RaiseMonitorList(byte[] payload);
     void RaiseInput(byte[] payload);
     void RaiseSelectMonitor(int index);
@@ -41,6 +49,7 @@ internal static class SessionFrameDispatcher
 {
     public const int MaxClipboardChars = 256 * 1024;
     public const int MaxMonitors = 16;
+    public const int MaxCopiedNames = 20;
     public const int MaxWallpaperBytes = 128 * 1024;
 
     public static void Dispatch(ISessionFrameSink sink, WireMessageType type, byte[] payload, bool isHost)
@@ -57,6 +66,38 @@ internal static class SessionFrameDispatcher
             // ── host → controller ──
             case WireMessageType.ScreenFrame when !isHost:
                 sink.RaiseScreenFrame(payload);
+                break;
+
+            case WireMessageType.ScreenTiles when !isHost:
+                sink.RaiseScreenTiles(payload); // fully checked by ScreenTileCodec before anything is decoded
+                break;
+
+            case WireMessageType.CursorShape when !isHost:
+                if (payload.Length == 1) sink.RaiseCursorShape(payload[0]);
+                break;
+
+            case WireMessageType.PeerFeatures when !isHost:
+                var features = JsonSerializer.Deserialize<TokenEnvelope<PeerFeature>>(payload);
+                if (features is not null && TokenOk(features.SessionToken)) sink.RaisePeerFeatures(features.Data & PeerFeature.All);
+                break;
+
+            case WireMessageType.CopiedFiles when !isHost:
+                var copied = JsonSerializer.Deserialize<TokenEnvelope<CopiedFilesPayload>>(payload);
+                if (copied is not null && TokenOk(copied.SessionToken) && Allowed(SessionPermissions.FileTransfer) &&
+                    copied.Data is { Names.Length: <= MaxCopiedNames, Count: >= 0 and <= 100_000 })
+                {
+                    sink.RaiseCopiedFiles(copied.Data);
+                }
+                break;
+
+            case WireMessageType.FilesReady when !isHost:
+                var ready = JsonSerializer.Deserialize<TokenEnvelope<FileDecisionPayload>>(payload);
+                if (ready is { Data: not null } && TokenOk(ready.SessionToken)) sink.RaiseFilesReady(ready.Data);
+                break;
+
+            case WireMessageType.CopiedFilesRequest when isHost:
+                var want = JsonSerializer.Deserialize<TokenEnvelope<bool>>(payload);
+                if (want is not null && TokenOk(want.SessionToken) && Allowed(SessionPermissions.FileTransfer)) sink.RaiseCopiedFilesRequest(want.Data);
                 break;
 
             case WireMessageType.MonitorList when !isHost:
@@ -116,11 +157,12 @@ internal static class SessionFrameDispatcher
                 if (q is not null && TokenOk(q.SessionToken)) sink.RaiseQuality(q.Data);
                 break;
 
-            case WireMessageType.FileOffer when isHost:
+            // Files normally go to the host only. The controller takes them just while it waits for files it asked for.
+            case WireMessageType.FileOffer when isHost || sink.ExpectsFiles:
                 if (Allowed(SessionPermissions.FileTransfer)) sink.RaiseFileOffer(payload); // token checked by receiver
                 break;
 
-            case WireMessageType.FileChunk when isHost:
+            case WireMessageType.FileChunk when isHost || sink.ExpectsFiles:
                 if (BinaryEnvelope.TryUnpack(payload, out var chunkToken, out var chunkId, out var chunkData) &&
                     TokenOk(chunkToken) && Allowed(SessionPermissions.FileTransfer))
                 {
@@ -128,7 +170,7 @@ internal static class SessionFrameDispatcher
                 }
                 break;
 
-            case WireMessageType.FileComplete when isHost:
+            case WireMessageType.FileComplete when isHost || sink.ExpectsFiles:
                 var done = JsonSerializer.Deserialize<TokenEnvelope<string>>(payload);
                 if (done is not null && TokenOk(done.SessionToken) && Allowed(SessionPermissions.FileTransfer)) sink.RaiseFileComplete(done.Data);
                 break;

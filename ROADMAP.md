@@ -12,11 +12,11 @@ These are ordered by how much each one hurts a real support session.
 
 | # | Gap | What you'd notice with a client | Root cause in code |
 |---|-----|--------------------------------|--------------------|
-| 1 | **Video pipeline** | Laggy and blurry on normal home internet, with delay that keeps growing | Every frame is a full-screen JPEG made with GDI BitBlt (about 100–250 KB per frame). At 30 FPS that's 25–60 Mbit/s. AnyDesk and RustDesk send only changed regions with a real codec, using 0.2–2 Mbit/s for office work. There's also no backpressure: frames pile up in the WebRTC send queue. |
+| 1 | **Video pipeline** (partly solved in 1.1.0) | Video and fast scrolling are still slow on weak connections; typing and office work are fine | Only changed parts are sent since 1.1.0, and the send queue is kept short. The parts are still JPEG made with GDI, without a real video codec or scroll detection. |
 | 2 | **Free public servers** | "Signaling not connected", or connections fail from some networks | Signaling runs on public `0.peerjs.com` and relay runs on the public `openrelay.metered.ca`. Both are shared and best-effort, with no guarantee, and either can disappear or throttle you. |
 | 3 | **No admin / UAC / lock screen** | The screen freezes or goes black when the client's PC shows a UAC prompt (e.g. while you install software). You can't type a Windows password or press Ctrl+Alt+Del, and you lose the machine after a reboot. | The app runs as the logged-in user. AnyDesk installs a SYSTEM service that follows the secure desktop. |
 | 4 | **No identity / trust** | Someone could claim your client's ID while it's offline, and on a LAN someone could intercept the connection | IDs are random numbers registered first-come on a public server. Nothing is signed, and the LAN TLS client accepts any certificate. |
-| 5 | **Fragile sessions** | A Wi-Fi blip ends the session | `Reconnecting` exists in the state machine but nothing uses it. |
+| 5 | ~~**Fragile sessions**~~ (solved in 1.1.0) | A lost connection continues by itself for up to two minutes | Still open: coming back after a restart of the other PC (needs the Phase 4 service). |
 | 6 | **Input gaps** | Alt+Tab and the Win key act on *your* PC. Arrow and Delete keys misbehave in some apps. You can't see the remote cursor shape. | `SendInput` sends only the virtual-key code (no scancodes or extended flag). There's no low-level keyboard hook and no cursor capture. |
 | 7 | **Support workflow** | The client can't chat back. Clipboard only goes your way, and only when you click a button. File transfer is unreliable. There's no address book. | Missing UI on the host side. The file protocol never waits for the host to accept. |
 | 8 | **Distribution** | Windows SmartScreen shows "Windows protected your PC" and clients get scared | The exe is unsigned and there's no auto-update. |
@@ -54,7 +54,7 @@ Each phase is shippable on its own. Rough effort is for one developer working pa
 ### Phase 1: Make it fast (≈3–5 weeks), the biggest win
 1. ~~**Flow control first**~~ ✅ done in 1.0.5 (`bufferedAmount` threshold).
 2. **DXGI Desktop Duplication** (`IDXGIOutputDuplication`) replaces BitBlt. It's GPU-backed, gives you **dirty rectangles** and **cursor shape and position** for free, and handles 60 FPS.
-3. **Intermediate step:** send only the dirty tiles (JPEG/WebP per tile) plus cursor updates. That's typically a 10–50× bandwidth cut for office work.
+3. ✅ done in 1.1.0 (without DXGI): **Intermediate step:** send only the dirty tiles (JPEG/WebP per tile) plus cursor updates. That's typically a 10–50× bandwidth cut for office work.
 4. **Real codec:** H.264 through a Media Foundation encoder MFT (hardware NVENC/QuickSync/AMF, falling back to software). Send it on a WebRTC **video track** (unreliable, low latency) instead of the reliable DataChannel. Keep input and control on the DataChannel.
 5. Adaptive bitrate and FPS from measured RTT and loss. Add a Speed / Balanced / Quality toggle in the viewer.
 
@@ -77,7 +77,7 @@ Each phase is shippable on its own. Rough effort is for one developer working pa
 - [ ] Optional **install mode**: a Windows Service (LocalSystem) that launches a per-session agent with `CreateProcessAsUser` into the active console session and follows desktop switches (`OpenInputDesktop`/`SetThreadDesktop`).
   This gives you UAC prompts, the lock/login screen, Ctrl+Alt+Del (`SendSAS`), and **reconnecting after a reboot**.
 - [ ] Portable mode stays as it is (no admin). In portable mode, the viewer shows a "Client must accept UAC locally" hint.
-- [ ] Auto-reconnect: keep the session token alive for N seconds, then do an ICE restart or redial.
+- [x] Auto-reconnect (1.1.0): both PCs redial for two minutes with a full new handshake and a new token; the old token is never reused.
 
 ### Phase 5: Client-friendly workflow (≈2–3 weeks)
 - [ ] **QuickSupport build:** a small exe whose only screen shows the ID and a big Accept/Deny button, pre-configured with your servers.
@@ -94,7 +94,7 @@ Each phase is shippable on its own. Rough effort is for one developer working pa
 - [ ] Crash reporting to the local log, plus "Send logs to technician" over the session.
 
 ### Suggested order if time is short
-~~Phase 0, flow control, Phase 3 identity, free dial-back~~ (done). Next: **real two-PC tests** (TODO.md morning checklist), then Phase 1 steps 2–3 (DXGI + dirty tiles, the biggest usability win), then reconnect (Phase 4), then QuickSupport build + code signing. At that point it's usable with clients for most jobs. Then Phase 3, Phase 4, Phase 5 and Phase 6.
+~~Phase 0, flow control, Phase 3 identity, free dial-back, changed parts only, reconnect~~ (done). Next: **real two-PC tests** (TODO.md checklists), then scroll detection, then code signing, then Phase 1 steps 2 and 4 (DXGI, H.264), then the Phase 4 service and the rest of Phase 5 and 6.
 
 ## 3. Definition of "replaces AnyDesk for me"
 - Connects by ID from a different city and network within 5 seconds, ≥95% of the time (including mobile hotspots and CGNAT, via your TURN server).

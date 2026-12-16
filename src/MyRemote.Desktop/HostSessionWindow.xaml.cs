@@ -30,6 +30,7 @@ public partial class HostSessionWindow : Window
     private DateTime? _connectedAtUtc;
     private bool _connected;
     private bool _ended;
+    private DateTime? _waitingUntilUtc; // connection lost; the same PC may continue until then
     private bool _suppressTileEvents;
     private SessionPermissions _pendingRequest;
 
@@ -124,6 +125,20 @@ public partial class HostSessionWindow : Window
 
     public void SetConnected(RemoteSession session)
     {
+        if (_ended) return;
+        if (_waitingUntilUtc is not null)
+        {
+            _waitingUntilUtc = null;
+            _connected = true;
+            SetTilesEnabled(true);
+            CountdownText.Text = string.Empty;
+            StatusDot.Fill = (Brush)FindResource("AccentSuccessBrush");
+            Title = $"MyRemote — {_remoteName} is connected";
+            AddSystemLine("Connected again");
+            ApplyPermissions(session.GrantedPermissions);
+            Tick();
+            return;
+        }
         EnterConnecting();          // request-only parts go away, whichever way we got here
         // Out of the way: bottom-right corner of the screen it is on (the helper can still minimize or move it).
         var area = SystemParameters.WorkArea;
@@ -154,11 +169,47 @@ public partial class HostSessionWindow : Window
         MicButton.IsEnabled = permissions.HasFlag(SessionPermissions.VoiceChat);
     }
 
+    /// <summary>The connection was lost. Says so, and that the same person may come back, until the time is over or the user ends it.</summary>
+    public void SetWaiting(DateTime untilUtc)
+    {
+        if (_ended) return;
+        _waitingUntilUtc = untilUtc;
+        _connected = false;
+        StatusDot.Fill = (Brush)FindResource("AccentWarningBrush");
+        Title = $"MyRemote — waiting for {_remoteName}";
+        RequestBar.Visibility = Visibility.Collapsed;
+        MicText.Text = "Mic off";
+        MicButton.Tag = null;
+        MicButton.IsEnabled = false;
+        ChatBox.IsEnabled = false;
+        SendButton.IsEnabled = false;
+        SetTilesEnabled(false);
+        AddSystemLine("Connection lost");
+        Tick();
+    }
+
+    /// <summary>Accepted, but the session never began (the other PC left in the meantime).</summary>
+    public void EndIfNeverConnected(string reason)
+    {
+        if (_connectedAtUtc is null) SetEnded(reason);
+    }
+
+    public void EndWaiting(string reason)
+    {
+        if (_waitingUntilUtc is not null) SetEnded(reason);
+    }
+
+    private void SetTilesEnabled(bool on)
+    {
+        foreach (var tile in new[] { ControlTile, ClipboardTile, FilesTile, VoiceTile, ChatTile, ProtectTile }) tile.IsEnabled = on;
+    }
+
     public void SetEnded(string reason)
     {
         if (_ended) return;
         _ended = true;
         _connected = false;
+        _waitingUntilUtc = null;
         StatusDot.Fill = (Brush)FindResource("TextMutedBrush");
         StatusText.Text = "Session ended";
         CountdownText.Text = reason;
@@ -167,7 +218,7 @@ public partial class HostSessionWindow : Window
         AddSystemLine($"Session ended: {reason}");
         ChatBox.IsEnabled = false;
         SendButton.IsEnabled = false;
-        foreach (var tile in new[] { ControlTile, ClipboardTile, FilesTile, VoiceTile, ChatTile, ProtectTile }) tile.IsEnabled = false;
+        SetTilesEnabled(false);
 
         var close = new DispatcherTimer { Interval = TimeSpan.FromSeconds(4) };
         close.Tick += (_, _) => { close.Stop(); Close(); };
@@ -263,6 +314,14 @@ public partial class HostSessionWindow : Window
         if (_connected && _connectedAtUtc is { } start)
         {
             StatusText.Text = $"Connected  {DateTime.UtcNow - start:hh\\:mm\\:ss}";
+            return;
+        }
+        if (_waitingUntilUtc is { } until)
+        {
+            var rest = until - DateTime.UtcNow;
+            if (rest < TimeSpan.Zero) rest = TimeSpan.Zero;
+            StatusText.Text = "Connection lost";
+            CountdownText.Text = $"{_remoteName} can continue for {rest:m\\:ss}. Press End session to stop this.";
             return;
         }
         if (_ended || _decision.Task.IsCompleted) return;

@@ -50,7 +50,8 @@ public sealed record SessionRequest(
     DateTimeOffset RequestedAtUtc,
     string Nonce,
     string SecurityCode = "",
-    bool IsKnownDevice = false);
+    bool IsKnownDevice = false,
+    bool IsResume = false);
 
 public sealed record SessionApprovalResult(
     bool Approved,

@@ -29,19 +29,21 @@ time limits, and without anyone being able to get in unnoticed.
 | Type their ID or click a recent card (green = online). | Verified identity, permission tiles, auto-decline. | Change permissions, answer requests, chat, mic, end. |
 
 ## Features
-- Screen view with multiple monitors, quality presets (automatic on slow links) and full screen (`F11`)
+- Screen view with multiple monitors, quality presets and full screen (`F11`); only changed parts are sent, which keeps slow links usable
 - Mouse and keyboard, including shortcuts (Alt+Tab, Windows key…) while the session window is focused
 - Ask for more access during a session (control, clipboard, files, voice, chat) — the other side allows or denies
-- Clipboard text sync, file transfer with SHA-256 verification, chat, two-way voice
+- Clipboard text sync, copy and paste of files and folders in both directions (the helped person is asked), chat, two-way voice
+- Reconnects by itself after a lost connection (Wi-Fi drop, change of network) for up to two minutes; the helped person sees it and can stop it
+- Both directions at once: somebody can connect to your PC while you help another one, without seeing that PC
 - Recent connections as cards with wallpaper preview and online / offline status
 - Known devices, session history, logs viewer (local time), light and dark theme
 - Local network discovery; Windows Firewall rule offered with one click
 
 ## What it can't do (yet)
-- Connect when **both** PCs are behind carrier-grade NAT (typical for mobile data/hotspots) — that needs a relay
-  server. See [NETWORKING.md](NETWORKING.md).
+- Connect when **both** PCs are behind strict provider networks (typical for mobile data/hotspots) — that needs a relay
+  server. With one of them it depends on the provider. See [NETWORKING.md](NETWORKING.md).
 - UAC prompts, the lock screen and Ctrl+Alt+Del (would need a Windows service).
-- Unattended access — by design, someone must accept every session.
+- Unattended access — by design, someone must accept every session. Only a session that was cut off can continue, for two minutes.
 
 ## Download & run
 Download `MyRemote.exe` from the [Releases](https://github.com/razeltech/myremote/releases) page and double-click

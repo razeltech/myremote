@@ -48,10 +48,15 @@ internal sealed class InMemoryKnownPeers : IKnownPeersRepository
 /// <summary>One simulated MyRemote installation (own key, own derived Device ID, own state).</summary>
 internal sealed class TestNode : IDisposable
 {
-    public TestNode(string name, ILoggerFactory? loggers = null)
+    public TestNode(string name, ILoggerFactory? loggers = null) : this(name, loggers, new TestSigner()) { }
+
+    /// <summary>Same PC and key as <paramref name="other"/>, with separate session state.</summary>
+    public TestNode(string name, TestNode other) : this(name, other.Loggers, other.Signer) { }
+
+    private TestNode(string name, ILoggerFactory? loggers, TestSigner signer)
     {
         Loggers = loggers ?? NullLoggerFactory.Instance;
-        Signer = new TestSigner();
+        Signer = signer;
         Sessions = new SessionManager(Loggers.CreateLogger<SessionManager>());
         Identity = new DeviceIdentity(
             DeviceKeyCrypto.DeriveDeviceId(Signer.PublicKeySpki), name, name, "Windows",

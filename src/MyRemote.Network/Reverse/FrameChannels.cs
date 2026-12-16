@@ -24,6 +24,8 @@ internal abstract class FrameChannel : IDisposable
     public abstract bool IsOpen { get; }
     public abstract bool IsCongested { get; }
     public abstract ulong BufferedBytes { get; }
+    /// <summary>Picture bytes that may be queued without delaying mouse and keyboard noticeably.</summary>
+    public abstract int FrameBudgetBytes { get; }
     public int MaxFrameBytes { get; set; } = SessionHandshake.MaxHandshakeFrameBytes;
 
     public event Action<FrameChannel, WireMessageType, byte[]>? FrameReceived;
@@ -65,7 +67,19 @@ internal sealed class DataChannelFrameChannel : FrameChannel
     public object? Owner { get; init; }
     public override bool IsOpen => !IsClosed && _dc.readyState == RTCDataChannelState.open;
     public override ulong BufferedBytes => _dc.bufferedAmount;
-    public override bool IsCongested => _dc.bufferedAmount > 256 * 1024;
+    public override bool IsCongested => MeasureQueue() > _speed.QueueLimit;
+    public override int FrameBudgetBytes => _speed.QueueLimit;
+
+    private readonly LinkSpeed _speed = new();
+    private long _enqueued;
+    private int _tuned;
+
+    private long MeasureQueue()
+    {
+        long queued = (long)_dc.bufferedAmount;
+        _speed.Update(Volatile.Read(ref _enqueued) - queued, queued, Environment.TickCount64);
+        return queued;
+    }
 
     private void Receive(byte[] packet)
     {
@@ -113,10 +127,12 @@ internal sealed class DataChannelFrameChannel : FrameChannel
     {
         if (!IsOpen) return;
 
-        // Bulk file data must not flood the SCTP buffer (would starve screen frames and use unbounded memory).
+        if (Interlocked.Exchange(ref _tuned, 1) == 0) SctpTuning.Apply(Owner);
+
+        // Bulk file data must never queue up: mouse, keyboard and picture would have to wait behind it.
         if (type == WireMessageType.FileChunk)
         {
-            while (IsOpen && _dc.bufferedAmount > 1024 * 1024)
+            while (IsOpen && MeasureQueue() > _speed.QueueLimit)
             {
                 await Task.Delay(10, ct).ConfigureAwait(false);
             }
@@ -140,6 +156,7 @@ internal sealed class DataChannelFrameChannel : FrameChannel
                 packet[8] = (byte)type;
                 BinaryPrimitives.WriteInt32BigEndian(packet.AsSpan(9, 4), totalLen);
                 if (count > 0) payload.Slice(offset, count).CopyTo(packet.AsMemory(13));
+                Interlocked.Add(ref _enqueued, packet.Length);
                 _dc.send(packet);
             }
         }
@@ -201,6 +218,7 @@ internal sealed class TlsFrameChannel : FrameChannel
     public TlsFrameChannel(TcpClient tcp, SslStream ssl, string binding, string kind) : base(() => binding)
     {
         _tcp = tcp;
+        try { _tcp.NoDelay = true; } catch (Exception ex) when (ex is SocketException or ObjectDisposedException) { /* already closed */ }
         _ssl = ssl;
         Kind = kind;
     }
@@ -209,6 +227,7 @@ internal sealed class TlsFrameChannel : FrameChannel
     public override bool IsOpen => !IsClosed && _tcp.Connected;
     public override ulong BufferedBytes => 0;
     public override bool IsCongested => Volatile.Read(ref _pendingWrites) > 1;
+    public override int FrameBudgetBytes => 256 * 1024;
 
     public void StartReading()
     {

@@ -10,7 +10,8 @@ namespace MyRemote.FileTransfer;
 /// </summary>
 public sealed class FileTransferService(ISessionManager sessionManager)
 {
-    public const int ChunkSizeBytes = 64 * 1024;
+    /// <summary>Fits into one network message, so a mouse click never waits behind a large block of file data.</summary>
+    public const int ChunkSizeBytes = 15 * 1024;
     public const long MaxFileSizeBytes = 2L * 1024 * 1024 * 1024; // 2 GB
 
     private readonly ConcurrentDictionary<string, IncomingFileState> _incoming = new();
@@ -158,14 +159,21 @@ public sealed class FileTransferService(ISessionManager sessionManager)
             state.BytesWritten,
             state.Offer.TotalBytes,
             IsCompleted: true,
-            IsCancelled: false);
+            IsCancelled: false,
+            SavedPath: state.TargetPath);
+    }
+
+    /// <summary>At session end: drop half-received files instead of leaving them open and on disk.</summary>
+    public void CancelAll()
+    {
+        foreach (var id in _incoming.Keys.ToArray()) CancelReceive(id);
     }
 
     public void CancelReceive(string transferId)
     {
         if (_incoming.TryRemove(transferId, out var state))
         {
-            state.Stream.Dispose();
+            lock (state) state.Stream.Dispose();
             try { File.Delete(state.TargetPath); } catch { /* ignore */ }
         }
     }

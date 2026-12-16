@@ -26,7 +26,15 @@ public enum WireMessageType : byte
     ReverseHello = 19,
     WallpaperThumbnail = 20,
     ControlRequest = 21,
-    PermissionRequest = 22
+    PermissionRequest = 22,
+
+    // Since 1.1.0. Sent only to a PC that announced it understands them (see PeerFeature).
+    ScreenTiles = 23,
+    CursorShape = 24,
+    PeerFeatures = 25,
+    CopiedFiles = 26,
+    CopiedFilesRequest = 27,
+    FilesReady = 28
 }
 
 public sealed record WireFrame(WireMessageType Type, byte[] Payload);

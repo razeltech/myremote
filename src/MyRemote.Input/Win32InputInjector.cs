@@ -159,6 +159,33 @@ public sealed class Win32InputInjector(ISessionManager sessionManager, ISecurity
         return true;
     }
 
+    public void ReleaseAll()
+    {
+        RemoteMouseButton[] buttons;
+        ushort[] keys;
+        lock (_guardLock)
+        {
+            buttons = [.. _pressedButtons];
+            keys = [.. _pressedKeys];
+            _pressedButtons.Clear();
+            _pressedKeys.Clear();
+        }
+        foreach (var key in keys) InjectKeyboard(new RemoteInputEvent(InputEventType.KeyUp, VirtualKey: key));
+        foreach (var button in buttons)
+        {
+            uint flag = button switch
+            {
+                RemoteMouseButton.Left => MouseeventfLeftup,
+                RemoteMouseButton.Right => MouseeventfRightup,
+                RemoteMouseButton.Middle => MouseeventfMiddleup,
+                _ => 0u
+            };
+            if (flag == 0) continue;
+            var input = new InputStruct { type = InputMouse, u = new InputUnion { mi = new MouseInput { dwFlags = flag } } };
+            _ = SendInput(1, [input], Marshal.SizeOf<InputStruct>()); // where the pointer is now
+        }
+    }
+
     public bool TryInject(RemoteInputEvent inputEvent, string? sessionToken)
     {
         var session = sessionManager.CurrentSession;

@@ -78,7 +78,17 @@ public partial class App : System.Windows.Application
         services.AddSingleton<RemotePeerTransport>();
         services.AddSingleton<WebRtcPeerTransport>();
         services.AddSingleton<InternetDiagnosticsService>();
-        services.AddSingleton<RemoteSessionCoordinator>();
+        services.AddSingleton(sp =>
+        {
+            var coordinator = ActivatorUtilities.CreateInstance<RemoteSessionCoordinator>(sp);
+            // Sessions this PC starts have their own state, so that somebody can connect to this PC at the same time.
+            var sessions = ActivatorUtilities.CreateInstance<SessionManager>(sp);
+            coordinator.UseForOutgoing(ActivatorUtilities.CreateInstance<RemoteSessionCoordinator>(sp, sessions,
+                ActivatorUtilities.CreateInstance<RemotePeerTransport>(sp, sessions),
+                ActivatorUtilities.CreateInstance<WebRtcPeerTransport>(sp, sessions),
+                new FileTransferService(sessions)));
+            return coordinator;
+        });
         services.AddSingleton<ThemeService>();
         services.AddSingleton<FirewallService>();
         services.AddSingleton(_fileLoggerProvider);

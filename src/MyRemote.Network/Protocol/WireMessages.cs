@@ -20,7 +20,9 @@ public sealed record HelloPayload(
     string Nonce,
     int ProtocolVersion = 0,
     string? PublicKey = null,
-    string? Signature = null);
+    string? Signature = null,
+    // Automatic attempt after a lost connection: continue that session or refuse, but never ask the user.
+    bool Resume = false);
 
 public sealed record ApprovalPayload(
     bool Approved,
@@ -30,7 +32,24 @@ public sealed record ApprovalPayload(
 
 public sealed record TokenEnvelope<T>(string SessionToken, T Data);
 
-public sealed record QualityPayload(int TargetFps, int JpegQuality, double Scale);
+/// <summary>Optional abilities. The controller announces its own in QualitySettings; the host answers with PeerFeatures.</summary>
+[Flags]
+public enum PeerFeature
+{
+    None = 0,
+    /// <summary>Changed-parts screen updates and pointer shapes.</summary>
+    ScreenTiles = 1,
+    /// <summary>Copy and paste of files and folders in both directions.</summary>
+    FilePaste = 2,
+    /// <summary>A lost session can be continued for a short time (both PCs need it).</summary>
+    Resume = 4,
+    All = ScreenTiles | FilePaste | Resume
+}
+
+public sealed record QualityPayload(int TargetFps, int JpegQuality, double Scale, PeerFeature Features = PeerFeature.None);
+
+/// <summary>Host to controller: files were copied on the host (names only, for display).</summary>
+public sealed record CopiedFilesPayload(string[] Names, int Count);
 
 public sealed record FileChunkPayload(string TransferId, byte[] Data);
 

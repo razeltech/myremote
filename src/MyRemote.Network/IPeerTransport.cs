@@ -22,7 +22,20 @@ public interface IPeerTransport
     /// </summary>
     Func<SessionRequest, CancellationToken, Task<SessionApprovalResult>>? IncomingApprovalHandler { get; set; }
 
+    /// <summary>How much picture data may be handed over at once without delaying mouse and keyboard noticeably.</summary>
+    int FrameBudgetBytes { get; }
+
+    /// <summary>Controller side: set only while files copied on the host were asked for; otherwise file data is refused.</summary>
+    bool ExpectsFiles { get; set; }
+
     event EventHandler<byte[]>? ScreenFrameReceived;
+    event EventHandler<byte[]>? ScreenTilesReceived;
+    event EventHandler<byte>? CursorShapeReceived;
+    event EventHandler<PeerFeature>? PeerFeaturesReceived;
+    event EventHandler<CopiedFilesPayload>? CopiedFilesReceived;
+    /// <summary>Host side: the technician wants the files copied here (true) or stops the transfer (false).</summary>
+    event EventHandler<bool>? CopiedFilesRequested;
+    event EventHandler<FileDecisionPayload>? FilesReadyReceived;
     event EventHandler<byte[]>? InputCommandPayloadReceived;
     event EventHandler<byte[]>? MonitorListPayloadReceived;
     event EventHandler<int>? SelectMonitorRequested;
@@ -48,5 +61,15 @@ public interface IPeerTransport
 
     Task SendRawAsync(WireMessageType type, ReadOnlyMemory<byte> payload, CancellationToken ct = default);
     Task SendTokenJsonAsync<T>(WireMessageType type, T data, CancellationToken ct = default);
+    /// <summary>
+    /// How the last session ended: true when the connection broke, false when one of the two users ended it.
+    /// Set before <see cref="SessionDisconnected"/> is raised.
+    /// </summary>
+    bool ConnectionLost { get; }
+
+    /// <summary>Ends the session on purpose and tells the other PC.</summary>
     Task DisconnectAsync(string reason = "Disconnected by user");
+
+    /// <summary>Gives up a connection that no longer works; counts as lost, not as ended by a user.</summary>
+    void Drop(string reason);
 }

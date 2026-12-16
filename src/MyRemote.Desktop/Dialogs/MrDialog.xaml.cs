@@ -16,7 +16,8 @@ public enum DialogKind
 }
 
 /// <summary>A button on a <see cref="MrDialog"/>. The result of Show() is the button's Id.</summary>
-public sealed record DialogButton(string Id, string Text, bool IsPrimary = false, bool IsDanger = false, bool IsCancel = false);
+public sealed record DialogButton(string Id, string Text, bool IsPrimary = false, bool IsDanger = false, bool IsCancel = false,
+    bool NeedsClick = false);
 
 /// <summary>
 /// MyRemote's themed dialog. Replaces Windows message boxes everywhere. Thread-safe: call from any thread.
@@ -109,7 +110,7 @@ public partial class MrDialog : Window
                 Style = (Style)FindResource(styleKey),
                 MinWidth = 96,
                 Margin = new Thickness(8, 0, 0, 0),
-                IsDefault = b.IsPrimary,
+                IsDefault = b.IsPrimary && !b.NeedsClick, // NeedsClick: Enter, typed into another window a moment ago, must not answer
                 IsCancel = b.IsCancel
             };
             button.Click += (_, _) =>

@@ -33,7 +33,7 @@
                     <Button x:Name="QualityBtn" Style="{StaticResource ToolbarIconButton}" Content="&#xE713;" ToolTip="Picture quality" Click="QualityBtn_Click" />
                     <Border Style="{StaticResource ToolbarDivider}" />
                     <Button Style="{StaticResource ToolbarIconButton}" Content="&#xE8C8;" ToolTip="Send my clipboard text now (text also syncs automatically when allowed)" Click="SyncClipboard_Click" />
-                    <Button Style="{StaticResource ToolbarIconButton}" Content="&#xE898;" ToolTip="Send a file" Click="SendFile_Click" />
+                    <Button Style="{StaticResource ToolbarIconButton}" Content="&#xE898;" ToolTip="Send files to Downloads on the remote PC. Or copy files here and press Ctrl+V there, or drag them onto the picture" Click="SendFile_Click" />
                     <Button x:Name="ChatBtn" Style="{StaticResource ToolbarIconButton}" Content="&#xE8BD;" ToolTip="Chat" Click="ToggleChat_Click" />
                     <Button x:Name="VoiceBtn" Style="{StaticResource ToolbarIconButton}" Content="&#xE720;" ToolTip="Voice: off (click to talk)" Click="ToggleVoice_Click" />
                     <Border Style="{StaticResource ToolbarDivider}" />
@@ -91,13 +91,15 @@
                 <ColumnDefinition x:Name="ChatColumn" Width="0" />
             </Grid.ColumnDefinitions>
 
-            <Border Grid.Column="0" Background="#07080B" Focusable="True" x:Name="ScreenHost">
+            <Border Grid.Column="0" Background="#07080B" Focusable="True" x:Name="ScreenHost"
+                    AllowDrop="True" DragOver="ScreenHost_DragOver" Drop="ScreenHost_Drop">
                 <Image x:Name="RemoteScreenImage"
                        Stretch="Uniform"
                        RenderOptions.BitmapScalingMode="HighQuality"
                        MouseMove="RemoteScreen_MouseMove"
                        MouseDown="RemoteScreen_MouseDown"
                        MouseUp="RemoteScreen_MouseUp"
+                       LostMouseCapture="RemoteScreen_LostMouseCapture"
                        MouseWheel="RemoteScreen_MouseWheel" />
             </Border>
 
@@ -119,6 +121,45 @@
                                VerticalAlignment="Center" FontSize="12.5" />
                     <Button x:Name="AskControlBtn" Content="Ask for control" Margin="14,0,0,0" Padding="10,5"
                             Style="{StaticResource PrimaryButtonStyle}" Click="AskControl_Click" />
+                </StackPanel>
+            </Border>
+
+            <!-- Connection lost: the last picture stays visible behind this -->
+            <Border x:Name="ReconnectBar" Grid.Column="0" Visibility="Collapsed" Background="#B0000000" Panel.ZIndex="10">
+                <Border HorizontalAlignment="Center" VerticalAlignment="Center" Padding="28,22" CornerRadius="10" MaxWidth="440"
+                        Background="{DynamicResource BgCardBrush}" BorderBrush="{DynamicResource BorderSubtleBrush}" BorderThickness="1">
+                    <StackPanel>
+                        <TextBlock Text="Connection lost. Reconnecting…" FontSize="16" FontWeight="SemiBold" HorizontalAlignment="Center" />
+                        <TextBlock x:Name="ReconnectText" FontSize="12.5" Margin="0,8,0,0" HorizontalAlignment="Center"
+                                   Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap" />
+                        <ProgressBar IsIndeterminate="True" Height="4" Margin="0,16,0,16" MinWidth="280" />
+                        <Button Content="Stop" Padding="22,8" HorizontalAlignment="Center" Style="{StaticResource SecondaryButtonStyle}" Click="StopReconnect_Click" />
+                    </StackPanel>
+                </Border>
+            </Border>
+
+            <!-- Files copied on either PC: offer, progress, result -->
+            <Border x:Name="TransferBar"
+                    Grid.Column="0"
+                    Visibility="Collapsed"
+                    VerticalAlignment="Bottom"
+                    HorizontalAlignment="Center"
+                    Margin="12,0,12,18"
+                    Padding="14,9"
+                    CornerRadius="8"
+                    Background="{DynamicResource BgCardBrush}"
+                    BorderBrush="{DynamicResource BorderSubtleBrush}"
+                    BorderThickness="1">
+                <StackPanel Orientation="Horizontal">
+                    <TextBlock Text="&#xE8C8;" FontFamily="Segoe MDL2 Assets" FontSize="15" VerticalAlignment="Center" Margin="0,0,11,0" />
+                    <StackPanel VerticalAlignment="Center">
+                        <TextBlock x:Name="TransferText" FontSize="12.5" TextWrapping="Wrap" MaxWidth="480" />
+                        <ProgressBar x:Name="TransferProgress" Height="4" Margin="0,6,0,0" Maximum="100" MinWidth="260" Visibility="Collapsed" />
+                    </StackPanel>
+                    <Button x:Name="TransferBtn" Margin="14,0,0,0" Padding="11,5" VerticalAlignment="Center"
+                            Style="{StaticResource PrimaryButtonStyle}" Click="TransferBtn_Click" />
+                    <Button x:Name="TransferCloseBtn" Style="{StaticResource ToolbarIconButton}" Content="&#xE711;" ToolTip="Hide"
+                            Margin="8,0,0,0" VerticalAlignment="Center" Click="TransferClose_Click" />
                 </StackPanel>
             </Border>
 

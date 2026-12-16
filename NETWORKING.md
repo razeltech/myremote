@@ -29,9 +29,31 @@ find each other. It never sees screen data and cannot impersonate anyone (see SE
 Your IP address is never typed or shared by hand. The app finds it itself and gives it only to the PC you are
 connecting to, as part of the setup.
 
+### Who sends first
+Many provider NATs move a PC to another public port when the other PC's packet arrives before its own first packet.
+To prevent that, the PC that starts holds back its public address until it knows the other one's. Each PC then sends
+one tiny packet with a short lifetime, which opens its own provider's NAT and expires before reaching the other PC.
+Only after that do the normal connection checks start (`PathOpener.cs`). If no path opens, up to three more attempts
+are made on new ports. The log line `Network type for direct connections` says how your network behaves:
+`Friendly` (direct connections normally work), `Strict` (a new port for every destination) or `Blocked` (no UDP).
+
+### One strict network (for example a mobile hotspot)
+A `Strict` network uses another port for every destination, so the port it announces is not the one the other PC will
+see. But mobile providers usually give one customer a small block of neighbouring ports. When the other PC's network is
+`Friendly`, that PC therefore opens its side for about 190 ports around the announced one, with tiny packets that expire
+on the way. The strict PC's checks then get in from whichever port it was given. This works if the provider stays in
+that range; some choose ports completely at random, and then it cannot work. If **both** networks are `Strict`, there is
+no free direct path.
+
+### When the connection is lost during a session
+Both PCs notice it at once if the connection was closed, otherwise after about 15 seconds without any data. From then on
+the helper's PC tries again for two minutes: first at the local address, then over the internet with all the paths above.
+So it also works after changing from Wi-Fi to a hotspot, as long as the new network allows a connection. Both PCs need 1.1.0.
+What the other PC checks before it lets the session continue is described in [SECURITY.md](SECURITY.md).
+
 ### When can't it connect?
-Only when **both** sides are unreachable: both behind provider NAT (CGNAT) or mobile data, no UPnP and no IPv6, *and*
-hole punching fails. Then something with a public address must sit in the middle. Free fixes:
+Mostly when **both** sides are unreachable: both behind provider NAT (CGNAT) or mobile data, no UPnP and no IPv6, *and*
+hole punching fails, usually because at least one network is `Strict`. Then something with a public address must sit in the middle. Free fixes:
 - **Ask your internet provider for a public IPv4** (often free or cheap). After that, path 2 works automatically.
 - **Enable IPv6** on your router if your provider offers it.
 - Use another network for that session (for example a phone hotspot often has IPv6).

@@ -5,7 +5,6 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
-using Microsoft.Win32;
 using MyRemote.Core.Interfaces;
 using MyRemote.Core.Models;
 using MyRemote.Desktop.Dialogs;
@@ -20,7 +19,8 @@ namespace MyRemote.Desktop;
 
 public partial class SessionViewerWindow : Window
 {
-    private readonly IPeerTransport _transport;
+    private IPeerTransport _transport; // replaced when a lost session continues
+    private readonly RemoteSessionCoordinator? _coordinator;
     private readonly ISessionManager _sessionManager;
     private readonly FileTransferService _fileTransferService;
     private readonly DispatcherTimer _statsTimer;
@@ -37,6 +37,10 @@ public partial class SessionViewerWindow : Window
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, TaskCompletionSource<FileDecisionPayload>> _pendingFileDecisions = new();
     private string _fileStatus = string.Empty;
     private bool _isSendingFile;
+    private readonly FilePasteService? _filePaste;
+    private readonly RemoteScreenPainter _painter;
+    private volatile bool _usesTiles; // the remote PC sends changed parts; late whole pictures are ignored
+    private (double X, double Y) _lastPosition;
     private int _decodePending; // controller side "latest frame wins": never queue more than one frame for the UI
 
     public SessionViewerWindow(
@@ -45,13 +49,21 @@ public partial class SessionViewerWindow : Window
         FileTransferService fileTransferService,
         string remoteTitle,
         string? pathLabel = null,
-        AppSettings? viewerSettings = null)
+        AppSettings? viewerSettings = null,
+        FilePasteService? filePaste = null,
+        RemoteSessionCoordinator? coordinator = null)
     {
-        // Fields first: XAML may raise events while InitializeComponent runs (that caused the 1.1.0 viewer crash).
+        // Fields first: XAML may raise events while InitializeComponent runs (that crashed an early build).
         _transport = transport;
         _sessionManager = sessionManager;
         _fileTransferService = fileTransferService;
+        _filePaste = filePaste;
+        _coordinator = coordinator;
         InitializeComponent();
+        _painter = new RemoteScreenPainter(RemoteScreenImage);
+        WatchCaptureHiding();
+        _moveTimer.Tick += (_, _) => SendPendingMove();
+        _barTimer.Tick += (_, _) => HideBar();
 
         var s = sessionManager.CurrentSession;
         _remoteDeviceId = s?.RemoteDeviceId;
@@ -64,23 +76,13 @@ public partial class SessionViewerWindow : Window
             bool fullScreen = viewerSettings.StartSessionsFullScreen;
             ContentRendered += (_, _) =>
             {
-                if (_qualityIndex != 1)
-                {
-                    var (_, q, scale) = QualityOptions[_qualityIndex];
-                    _ = _transport.SendTokenJsonAsync(WireMessageType.QualitySettings, new QualityPayload(30, q, scale));
-                }
+                SendQuality(); // also tells the remote PC what this version understands
                 if (fullScreen && !_isFullScreen) ToggleFullScreen_Click(this, new RoutedEventArgs());
             };
         }
         ApplyTrustBadge(s);
 
-        _transport.ScreenFrameReceived += OnScreenFrameReceived;
-        _transport.MonitorListPayloadReceived += OnMonitorListReceived;
-        _transport.ChatReceived += OnChatReceived;
-        _transport.VoiceAudioReceived += OnVoiceAudioReceived;
-        _transport.FileDecisionReceived += OnFileDecisionReceived;
-        _transport.PermissionsUpdated += OnPermissionsUpdated;
-        _transport.SessionDisconnected += OnSessionDisconnected;
+        AttachTransport(transport);
 
         _voiceAudio.AudioCaptured += pcm =>
         {
@@ -97,16 +99,22 @@ public partial class SessionViewerWindow : Window
             DurationRun.Text = elapsed.ToString(@"hh\:mm\:ss");
             int fps = Interlocked.Exchange(ref _frameCount, 0);
             long kb = Interlocked.Exchange(ref _bytesReceived, 0) / 1024;
+            // Only changes are sent, so a quiet screen needs no updates at all.
+            var picture = _usesTiles && fps == 0 ? "no changes" : _usesTiles ? $"{fps} updates/s" : $"{fps} FPS";
             TelemetryRun.Text = string.IsNullOrEmpty(_fileStatus)
-                ? $"{fps} FPS · {kb} KB/s"
-                : $"{fps} FPS · {kb} KB/s · {_fileStatus}";
+                ? $"{picture} · {kb} KB/s"
+                : $"{picture} · {kb} KB/s · {_fileStatus}";
         };
         _statsTimer.Start();
 
         // Shortcuts (Alt+Tab, Win, Ctrl+Esc, Alt+F4 …) go to the remote PC while this window is active.
         _keyboard = new KeyboardCapture(OnCapturedKey);
         Activated += (_, _) => _keyboard.Start();
-        Deactivated += (_, _) => ReleaseCapturedKeys();
+        Deactivated += (_, _) =>
+        {
+            ReleaseCapturedKeys();
+            ReleaseButtons();
+        };
     }
 
     private readonly KeyboardCapture _keyboard;
@@ -118,6 +126,10 @@ public partial class SessionViewerWindow : Window
         if (vk == 0x7A) return false;                                  // F11 stays local (full screen)
         if (ChatInputBox.IsKeyboardFocused) return false;              // typing in the chat box
         if (!_sessionManager.HasPermission(SessionPermissions.KeyboardInput)) return false;
+
+        if (isDown && TryPasteLocalFiles(vk,
+                ctrl: _keysDownRemotely.Contains(VkLeftCtrl) || _keysDownRemotely.Contains(VkRightCtrl),
+                otherModifier: _keysDownRemotely.Overlaps([0xA0, 0xA1, 0xA4, 0xA5, 0x5B, 0x5C]))) return true;
 
         if (isDown) _keysDownRemotely.Add(vk);
         else if (!_keysDownRemotely.Remove(vk)) return true;           // release of a key pressed before capture
@@ -155,7 +167,7 @@ public partial class SessionViewerWindow : Window
                 bmp.StreamSource = ms;
                 bmp.EndInit();
                 bmp.Freeze();
-                RemoteScreenImage.Source = bmp;
+                if (!_usesTiles) RemoteScreenImage.Source = bmp;
             }
             catch
             {
@@ -177,13 +189,17 @@ public partial class SessionViewerWindow : Window
         list = list.Take(16).Where(m => m.Width is > 0 and <= 16384 && m.Height is > 0 and <= 16384).ToList();
         Dispatcher.BeginInvoke(() =>
         {
+            if (ReferenceEquals(payload, _shownMonitorList)) return; // the event and the stored copy can both arrive
+            _shownMonitorList = payload;
             _monitors = list;
             _selectedMonitorIndex = 0;
             MonitorBtn.IsEnabled = list.Count > 1;
+            RestoreMonitor(list.Count);
             MonitorBtn.ToolTip = list.Count > 1 ? $"Choose screen ({list.Count} screens)" : "The remote PC has one screen";
         });
     }
 
+    private byte[]? _shownMonitorList;
     private bool _controlRequestPending;
     private SessionPermissions _askPending;   // non-control permissions asked for, waiting for the answer
     private bool _endedByMe;
@@ -313,18 +329,27 @@ public partial class SessionViewerWindow : Window
 
     private int _qualityIndex = 1;
 
+    private void SendQuality()
+    {
+        var (_, quality, scale) = QualityOptions[_qualityIndex];
+        var features = PeerFeature.ScreenTiles;
+        if (_filePaste is not null) features |= PeerFeature.FilePaste;
+        if (_coordinator is not null) features |= PeerFeature.Resume;
+        _ = _transport.SendTokenJsonAsync(WireMessageType.QualitySettings, new QualityPayload(30, quality, scale, features));
+    }
+
     private void QualityBtn_Click(object sender, RoutedEventArgs e)
     {
         var menu = new ContextMenu { PlacementTarget = QualityBtn, Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom };
         for (int i = 0; i < QualityOptions.Length; i++)
         {
-            var (label, q, scale) = QualityOptions[i];
+            var label = QualityOptions[i].Label;
             var item = new MenuItem { Header = label, IsChecked = i == _qualityIndex };
             int idx = i;
             item.Click += (_, _) =>
             {
                 _qualityIndex = idx;
-                _ = _transport.SendTokenJsonAsync(WireMessageType.QualitySettings, new QualityPayload(30, q, scale));
+                SendQuality();
             };
             menu.Items.Add(item);
         }
@@ -410,30 +435,13 @@ public partial class SessionViewerWindow : Window
         VoiceBtn.ToolTip = "Voice: off (click to talk)";
     }
 
-    private void OnSessionDisconnected(object? sender, string reason)
-    {
-        Dispatcher.BeginInvoke(() =>
-        {
-            if (_endedByMe)
-            {
-                Close();
-                return;
-            }
-
-            Hide();
-            var choice = MrDialog.Show("Session ended", reason, DialogKind.Info,
-                buttons: [new DialogButton("close", "Close", IsCancel: true), new DialogButton("reconnect", "Reconnect", IsPrimary: true)]);
-            Close();
-            if (choice == "reconnect" && _remoteDeviceId is { } id) ReconnectRequested?.Invoke(id);
-        });
-    }
-
     private (double nx, double ny) GetNormalizedCoords(System.Windows.Input.MouseEventArgs e)
     {
         var pos = e.GetPosition(RemoteScreenImage);
         double w = Math.Max(1.0, RemoteScreenImage.ActualWidth);
         double h = Math.Max(1.0, RemoteScreenImage.ActualHeight);
-        return (Math.Clamp(pos.X / w, 0.0, 1.0), Math.Clamp(pos.Y / h, 0.0, 1.0));
+        _lastPosition = (Math.Clamp(pos.X / w, 0.0, 1.0), Math.Clamp(pos.Y / h, 0.0, 1.0));
+        return _lastPosition;
     }
 
     private MonitorDescriptor? ActiveMonitor =>
@@ -451,51 +459,108 @@ public partial class SessionViewerWindow : Window
         _ = _transport.SendTokenJsonAsync(WireMessageType.InputCommand, enriched);
     }
 
+    private readonly HashSet<RemoteMouseButton> _buttonsDown = [];
+    private readonly DispatcherTimer _moveTimer = new(DispatcherPriority.Input) { Interval = TimeSpan.FromMilliseconds(8) };
+    private (double X, double Y)? _pendingMove;
+
     private void RemoteScreen_MouseMove(object sender, System.Windows.Input.MouseEventArgs e)
     {
-        if ((DateTime.UtcNow - _lastMouseMoveSent).TotalMilliseconds < 16) return;
-        _lastMouseMoveSent = DateTime.UtcNow;
-        var (nx, ny) = GetNormalizedCoords(e);
-        SendInput(new RemoteInputEvent(InputEventType.MouseMove, nx, ny));
+        _pendingMove = GetNormalizedCoords(e);
+        SendPendingMove();
     }
+
+    /// <summary>At most one position per 12 ms and none while the link is busy, but the last position is always sent.</summary>
+    private void SendPendingMove()
+    {
+        if (_pendingMove is not { } p) { _moveTimer.Stop(); return; }
+        var now = DateTime.UtcNow;
+        var since = now - _lastMouseMoveSent;
+        if (since.TotalMilliseconds < 12 || (_transport.IsCongested && since.TotalMilliseconds < 100))
+        {
+            _moveTimer.Start();
+            return;
+        }
+        _moveTimer.Stop();
+        _pendingMove = null;
+        _lastMouseMoveSent = now;
+        SendInput(new RemoteInputEvent(InputEventType.MouseMove, p.X, p.Y));
+    }
+
+    private static RemoteMouseButton ToRemote(MouseButton button) => button switch
+    {
+        MouseButton.Left => RemoteMouseButton.Left,
+        MouseButton.Right => RemoteMouseButton.Right,
+        MouseButton.Middle => RemoteMouseButton.Middle,
+        _ => RemoteMouseButton.None
+    };
 
     private void RemoteScreen_MouseDown(object sender, MouseButtonEventArgs e)
     {
         ScreenHost.Focus();
+        var btn = ToRemote(e.ChangedButton);
+        if (btn == RemoteMouseButton.None) return;
+        _pendingMove = null; // the click carries its own position
+        _buttonsDown.Add(btn);
+        RemoteScreenImage.CaptureMouse(); // dragging may leave the picture; the release must still arrive
         var (nx, ny) = GetNormalizedCoords(e);
-        var btn = e.ChangedButton switch
-        {
-            MouseButton.Left => RemoteMouseButton.Left,
-            MouseButton.Right => RemoteMouseButton.Right,
-            MouseButton.Middle => RemoteMouseButton.Middle,
-            _ => RemoteMouseButton.None
-        };
-        if (btn != RemoteMouseButton.None)
-        {
-            SendInput(new RemoteInputEvent(InputEventType.MouseDown, nx, ny, btn));
-        }
+        SendInput(new RemoteInputEvent(InputEventType.MouseDown, nx, ny, btn));
     }
 
     private void RemoteScreen_MouseUp(object sender, MouseButtonEventArgs e)
     {
+        var btn = ToRemote(e.ChangedButton);
+        if (!_buttonsDown.Remove(btn)) return;
+        _pendingMove = null;
         var (nx, ny) = GetNormalizedCoords(e);
-        var btn = e.ChangedButton switch
+        SendInput(new RemoteInputEvent(InputEventType.MouseUp, nx, ny, btn));
+        if (_buttonsDown.Count == 0) RemoteScreenImage.ReleaseMouseCapture();
+    }
+
+    private void RemoteScreen_LostMouseCapture(object sender, System.Windows.Input.MouseEventArgs e) => ReleaseButtons();
+
+    /// <summary>Another window took over in the middle of a click or drag: let go on the remote PC as well.</summary>
+    private void ReleaseButtons()
+    {
+        foreach (var btn in _buttonsDown.ToArray())
         {
-            MouseButton.Left => RemoteMouseButton.Left,
-            MouseButton.Right => RemoteMouseButton.Right,
-            MouseButton.Middle => RemoteMouseButton.Middle,
-            _ => RemoteMouseButton.None
-        };
-        if (btn != RemoteMouseButton.None)
-        {
-            SendInput(new RemoteInputEvent(InputEventType.MouseUp, nx, ny, btn));
+            SendInput(new RemoteInputEvent(InputEventType.MouseUp, _lastPosition.X, _lastPosition.Y, btn));
         }
+        _buttonsDown.Clear();
     }
 
     private void RemoteScreen_MouseWheel(object sender, MouseWheelEventArgs e)
     {
+        _pendingMove = null;
         var (nx, ny) = GetNormalizedCoords(e);
         SendInput(new RemoteInputEvent(InputEventType.MouseWheel, nx, ny, WheelDelta: e.Delta));
+    }
+
+    private void OnCursorShape(object? sender, byte shape)
+    {
+        var cursor = (RemoteCursorShape)shape switch
+        {
+            RemoteCursorShape.Text => Cursors.IBeam,
+            RemoteCursorShape.Hand => Cursors.Hand,
+            RemoteCursorShape.Wait => Cursors.Wait,
+            RemoteCursorShape.Busy => Cursors.AppStarting,
+            RemoteCursorShape.Cross => Cursors.Cross,
+            RemoteCursorShape.SizeAll => Cursors.SizeAll,
+            RemoteCursorShape.SizeWE => Cursors.SizeWE,
+            RemoteCursorShape.SizeNS => Cursors.SizeNS,
+            RemoteCursorShape.SizeNWSE => Cursors.SizeNWSE,
+            RemoteCursorShape.SizeNESW => Cursors.SizeNESW,
+            RemoteCursorShape.No => Cursors.No,
+            _ => Cursors.Arrow
+        };
+        Dispatcher.BeginInvoke(() => RemoteScreenImage.Cursor = cursor);
+    }
+
+    private void OnScreenTilesReceived(object? sender, byte[] payload)
+    {
+        if (!_painter.Enqueue(payload)) return;
+        _usesTiles = true;
+        Interlocked.Add(ref _bytesReceived, payload.Length);
+        Interlocked.Increment(ref _frameCount);
     }
 
     private void Window_PreviewKeyDown(object sender, System.Windows.Input.KeyEventArgs e)
@@ -510,6 +575,11 @@ public partial class SessionViewerWindow : Window
         int vk = KeyInterop.VirtualKeyFromKey(e.Key == Key.System ? e.SystemKey : e.Key);
         if (vk > 0 && vk <= 0xFE)
         {
+            if (TryPasteLocalFiles((ushort)vk, Keyboard.Modifiers.HasFlag(ModifierKeys.Control), (Keyboard.Modifiers & ~ModifierKeys.Control) != 0))
+            {
+                e.Handled = true;
+                return;
+            }
             SendInput(new RemoteInputEvent(InputEventType.KeyDown, VirtualKey: (ushort)vk));
         }
     }
@@ -531,81 +601,13 @@ public partial class SessionViewerWindow : Window
             ShowNotAllowed("Clipboard not allowed", SessionPermissions.ClipboardShare);
             return;
         }
-        if (Clipboard.ContainsText())
-        {
-            _ = _transport.SendTokenJsonAsync(WireMessageType.ClipboardText, Clipboard.GetText());
-        }
-    }
-
-    private async void SendFile_Click(object sender, RoutedEventArgs e)
-    {
-        if (!_sessionManager.HasPermission(SessionPermissions.FileTransfer))
-        {
-            ShowNotAllowed("File transfer not allowed", SessionPermissions.FileTransfer);
-            return;
-        }
-        if (_isSendingFile)
-        {
-            MrDialog.Show("Please wait", "A file is already being sent.", DialogKind.Info, owner: this);
-            return;
-        }
-
-        var dlg = new OpenFileDialog();
-        if (dlg.ShowDialog(this) != true) return;
-
-        _isSendingFile = true;
         try
         {
-            _fileStatus = "Preparing file…";
-            var offer = await _fileTransferService.PrepareOfferAsync(dlg.FileName);
-
-            // 1. Offer, then wait for the remote user to accept before sending any data.
-            var decisionTcs = new TaskCompletionSource<FileDecisionPayload>(TaskCreationOptions.RunContinuationsAsynchronously);
-            _pendingFileDecisions[offer.TransferId] = decisionTcs;
-            _fileStatus = $"Waiting for remote user to accept {offer.FileName}…";
-            await _transport.SendTokenJsonAsync(WireMessageType.FileOffer, offer);
-
-            var finished = await Task.WhenAny(decisionTcs.Task, Task.Delay(TimeSpan.FromMinutes(2)));
-            _pendingFileDecisions.TryRemove(offer.TransferId, out _);
-            if (finished != decisionTcs.Task)
-            {
-                MrDialog.Show("No answer", "The remote user did not answer the file offer.", DialogKind.Info, owner: this);
-                return;
-            }
-
-            var decision = await decisionTcs.Task;
-            if (!decision.Accepted)
-            {
-                MrDialog.Show("File not sent", decision.Reason ?? "The remote user declined the file.", DialogKind.Info, owner: this);
-                return;
-            }
-
-            // 2. Stream binary chunks (transport applies backpressure), showing progress.
-            byte[] buffer = new byte[FileTransferService.ChunkSizeBytes];
-            long sent = 0;
-            await using (var fs = File.OpenRead(dlg.FileName))
-            {
-                int read;
-                while ((read = await fs.ReadAsync(buffer)) > 0)
-                {
-                    if (!_transport.IsSessionActive) throw new IOException("Session ended during transfer.");
-                    await _transport.SendTokenBinaryAsync(_sessionManager, WireMessageType.FileChunk, offer.TransferId, buffer.AsMemory(0, read));
-                    sent += read;
-                    _fileStatus = $"Sending {offer.FileName}: {(offer.TotalBytes == 0 ? 100 : sent * 100 / offer.TotalBytes)}%";
-                }
-            }
-
-            await _transport.SendTokenJsonAsync(WireMessageType.FileComplete, offer.TransferId);
-            MrDialog.Show("File sent", $"{offer.FileName} ({offer.TotalBytes:N0} bytes) was delivered; the remote PC verifies its integrity.", DialogKind.Success, owner: this);
+            if (Clipboard.ContainsText() && Clipboard.GetText() is { Length: > 0 } text) _ = _transport.SendTokenJsonAsync(WireMessageType.ClipboardText, text);
         }
-        catch (Exception ex)
+        catch (System.Runtime.InteropServices.ExternalException)
         {
-            MrDialog.Error("File transfer failed", ex.Message, owner: this);
-        }
-        finally
-        {
-            _isSendingFile = false;
-            _fileStatus = string.Empty;
+            MrDialog.Show("Clipboard busy", "Another program is using the clipboard. Please try again.", DialogKind.Info, owner: this);
         }
     }
 
@@ -642,6 +644,11 @@ public partial class SessionViewerWindow : Window
     private async void Disconnect_Click(object sender, RoutedEventArgs e)
     {
         _endedByMe = true;
+        if (_reconnectCts is not null)
+        {
+            Close(); // stops reconnecting
+            return;
+        }
         await _transport.DisconnectAsync("Disconnected by controller");
         Close();
     }
@@ -652,13 +659,13 @@ public partial class SessionViewerWindow : Window
         _keyboard.Dispose();
         _statsTimer.Stop();
         _voiceAudio.Dispose();
-        _transport.ScreenFrameReceived -= OnScreenFrameReceived;
-        _transport.MonitorListPayloadReceived -= OnMonitorListReceived;
-        _transport.ChatReceived -= OnChatReceived;
-        _transport.VoiceAudioReceived -= OnVoiceAudioReceived;
-        _transport.FileDecisionReceived -= OnFileDecisionReceived;
-        _transport.PermissionsUpdated -= OnPermissionsUpdated;
-        _transport.SessionDisconnected -= OnSessionDisconnected;
+        _closed = true;
+        _reconnectCts?.Cancel();
+        DetachTransport(_transport);
+        _pasteCts?.Cancel();
+        _moveTimer.Stop();
+        _barTimer.Stop();
+        _painter.Dispose();
         if (_transport.IsSessionActive)
         {
             await _transport.DisconnectAsync("Viewer window closed");

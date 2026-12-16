@@ -40,6 +40,9 @@ public sealed class WebRtcPeerTransport(
     public static readonly TimeSpan ApprovalTimeout = TimeSpan.FromSeconds(60);
     /// <summary>The host waits this long for the controller's WebRTC leg before starting its own (host-offered) leg.</summary>
     public static readonly TimeSpan CallbackDelay = TimeSpan.FromSeconds(3);
+    /// <summary>A host-offered leg that has no path after this time is replaced by a new one on a new port.</summary>
+    public static readonly TimeSpan CallbackRetryInterval = TimeSpan.FromSeconds(8);
+    private const int MaxCallbackLegs = 3;
 
     /// <summary>
     /// True when the given Device ID is visible via LAN discovery. Only then is a private address in the peer's offer
@@ -136,6 +139,25 @@ public sealed class WebRtcPeerTransport(
         return false;
     }
 
+    // ── Both directions at once ──
+    // This PC can help one PC while somebody helps this one. Each direction has its own transport and session; they share
+    // the single registration at the signaling server, because a Device ID can be registered only once.
+    private WebRtcPeerTransport? _shared;   // set on the outgoing transport: the one that owns the registration
+    private WebRtcPeerTransport? _outgoing; // set on the owner
+
+    /// <summary>Lets <paramref name="outgoing"/> make connections through this transport's registration.</summary>
+    public void ShareSignalingWith(WebRtcPeerTransport outgoing)
+    {
+        _outgoing = outgoing;
+        outgoing._shared = this;
+    }
+
+    private string LocalPeerId => _shared?._localPeerId ?? _localPeerId;
+    private NatKind Nat => TestNat ?? _shared?._natKind ?? _natKind;
+
+    /// <summary>Test seam: pretend this PC's network is of this kind.</summary>
+    internal NatKind? TestNat { get; set; }
+
     private ClientWebSocket? _ws;
     private volatile bool _signalingRegistered;
     private CancellationTokenSource? _signalingCts;
@@ -149,6 +171,8 @@ public sealed class WebRtcPeerTransport(
     private bool _reverseEnabled = true;
     private string _signalingToken = Guid.NewGuid().ToString("N")[..16];
     private volatile bool _signalingRetryFast;
+    private volatile NatKind _natKind = NatKind.Unknown;
+    private volatile bool _measuringNat;
 
     private Attempt? _attempt;
 
@@ -158,11 +182,24 @@ public sealed class WebRtcPeerTransport(
     /// <summary>Test seam: the host ignores only the controller-offered WebRTC leg (forces the host-offered leg).</summary>
     internal bool TestIgnoreControllerOfferedLeg { get; set; }
 
+    /// <summary>Test seam: behave like version 1.0.0 (no ordering of first packets, one host-offered leg).</summary>
+    internal bool TestLegacyPath { get; set; }
+
+    /// <summary>Test seam: use only this STUN server.</summary>
+    internal string? TestStunOnly { get; set; }
+
+    /// <summary>Test seam: which addresses openers may be sent to.</summary>
+    internal Func<System.Net.IPAddress, bool> OpenerTargetAllowed { get; set; } = PathOpener.IsInternetAddress;
+
+    /// <summary>How this network treats direct connections (measured when the app starts and after a network change).</summary>
+    public NatKind LocalNat => Nat;
+
     public Func<SessionRequest, CancellationToken, Task<SessionApprovalResult>>? IncomingApprovalHandler { get; set; }
 
     /// <summary>True once the signaling server confirmed our peer id (PeerJS "OPEN").</summary>
-    public bool IsSignalingConnected => _ws?.State == WebSocketState.Open && _signalingRegistered;
-    public string? LastSignalingError { get; private set; }
+    public bool IsSignalingConnected => _shared?.IsSignalingConnected ?? (_ws?.State == WebSocketState.Open && _signalingRegistered);
+    private string? _signalingError;
+    public string? LastSignalingError { get => _shared?._signalingError ?? _signalingError; private set => _signalingError = value; }
     public bool HasTurnRelay => ParseTurnUrls(_customTurnServer).Count > 0;
 
     /// <summary>Human-readable path of the active session, e.g. "Direct P2P (WebRTC)".</summary>
@@ -170,8 +207,16 @@ public sealed class WebRtcPeerTransport(
 
     public bool IsSessionActive => _attempt?.Active is { IsOpen: true } && sessionManager.State == ConnectionState.Connected;
     public bool IsCongested => _attempt?.Active is { IsCongested: true };
+    public int FrameBudgetBytes => _attempt?.Active?.FrameBudgetBytes ?? LinkSpeed.MinQueue;
 
     public event EventHandler<byte[]>? ScreenFrameReceived;
+    public event EventHandler<byte[]>? ScreenTilesReceived;
+    public event EventHandler<byte>? CursorShapeReceived;
+    public event EventHandler<PeerFeature>? PeerFeaturesReceived;
+    public event EventHandler<CopiedFilesPayload>? CopiedFilesReceived;
+    public event EventHandler<bool>? CopiedFilesRequested;
+    public event EventHandler<FileDecisionPayload>? FilesReadyReceived;
+    public bool ExpectsFiles { get; set; }
     public event EventHandler<byte[]>? InputCommandPayloadReceived;
     public event EventHandler<byte[]>? MonitorListPayloadReceived;
     public event EventHandler<int>? SelectMonitorRequested;
@@ -214,20 +259,19 @@ public sealed class WebRtcPeerTransport(
         public bool DirectChannelOpened { get; set; }
         public ReverseOfferInfo? PeerReverseOffer { get; set; }
 
-        // Second WebRTC leg where the HOST makes the offer (ICE often succeeds in one direction only).
-        public RTCPeerConnection? CallbackPc { get; set; }
-        public string? CallbackConnId { get; set; }
-        public string? CallbackOfferSdp { get; set; }
-        public string? CallbackAnswerSdp { get; set; }
-        public bool CallbackRemoteSet { get; set; }
-        public bool CallbackOfferSent { get; set; }
-        public ConcurrentQueue<RTCIceCandidateInit> CallbackPendingRemote { get; } = new();
-        public ConcurrentQueue<object> CallbackOutgoingBeforeOffer { get; } = new();
+        public PathOpener? Opener { get; set; }
+        /// <summary>What the other PC reported about its own network.</summary>
+        public NatKind RemoteNat { get; set; }
+
+        // WebRTC leg where the HOST makes the offer (ICE often succeeds in one direction only). Replaced on a retry.
+        public CallbackLeg? Callback { get; set; }
+        public int CallbackLegsSeen { get; set; }
 
         // controller context for channels that arrive later
         public DeviceIdentity? LocalIdentity { get; set; }
         public string LocalDisplayName { get; set; } = string.Empty;
         public SessionPermissions Requested { get; set; }
+        public bool Resume { get; set; }
         public string? LastSecurityError { get; set; }
 
         // controller
@@ -242,6 +286,48 @@ public sealed class WebRtcPeerTransport(
         public HostHelloPayload? SentHostHello { get; set; }
         public CancellationTokenSource? ApprovalCts { get; set; }
         public int HelloHandled;
+    }
+
+    private sealed class CallbackLeg
+    {
+        public required string ConnId { get; init; }
+        public required RTCPeerConnection Pc { get; init; }
+        public required PathOpener Opener { get; init; }
+        public string? OfferSdp { get; set; }
+        public string? AnswerSdp { get; set; }
+        public bool RemoteSet { get; set; }
+        public bool OfferSent { get; set; }
+        public ConcurrentQueue<RTCIceCandidateInit> PendingRemote { get; } = new();
+        public ConcurrentQueue<object> OutgoingBeforeOffer { get; } = new();
+        public bool HasPath => Pc.iceConnectionState is RTCIceConnectionState.connected;
+    }
+
+    private PathOpener CreateOpener(Attempt attempt, RTCPeerConnection pc, string role, bool isOfferer, bool peerOpensFirst) =>
+        new(pc, role, isOfferer, peerOpensFirst, enabled: !TestLegacyPath, OpenerTargetAllowed, logger, attempt.Cts.Token)
+        {
+            // Asked when the peer's address arrives: its answer, which says what kind of network it has, is known by then.
+            PeerPortIsUncertain = () => attempt.RemoteNat == NatKind.Strict && Nat != NatKind.Strict
+        };
+
+    private static bool IsTrue(JsonElement payload, string name) =>
+        payload.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.True;
+
+    private static NatKind ReadNat(JsonElement payload) =>
+        payload.TryGetProperty("myremoteNat", out var v) && v.ValueKind == JsonValueKind.String &&
+        Enum.TryParse<NatKind>(v.GetString(), out var kind) && Enum.IsDefined(kind) ? kind : NatKind.Unknown;
+
+    private async Task MeasureNatAsync(CancellationToken ct)
+    {
+        try
+        {
+            _measuringNat = true;
+            _natKind = NatKind.Unknown;
+            _natKind = await NatProbe.RunAsync(_stunServer, ct).ConfigureAwait(false);
+            logger.LogInformation("Network type for direct connections: {Kind}", _natKind);
+        }
+        catch (OperationCanceledException) { /* stopping */ }
+        catch (Exception ex) { logger.LogInformation("Network type check failed: {Message}", ex.Message); }
+        finally { _measuringNat = false; }
     }
 
     // ───────────────────────────── Signaling ─────────────────────────────
@@ -266,6 +352,7 @@ public sealed class WebRtcPeerTransport(
         _signalingCts = new CancellationTokenSource();
         var ct = _signalingCts.Token;
         _ = Task.Run(() => SignalingLoopAsync(ct), ct);
+        _ = Task.Run(() => MeasureNatAsync(ct), ct);
         if (_reverseEnabled)
         {
             _ = Task.Run(() => upnp.DiscoverAsync(ct), ct); // warm up so the first connect is fast
@@ -282,6 +369,7 @@ public sealed class WebRtcPeerTransport(
         _turnUsername = settings.TurnUsername;
         _turnPassword = settings.TurnPassword;
         _reverseEnabled = settings.EnableReverseConnections;
+        _outgoing?.UpdateIceSettings(settings);
     }
 
     public void StopSignaling()
@@ -311,6 +399,8 @@ public sealed class WebRtcPeerTransport(
         if (_localIdentity is null || _signalingCts is null) return;
         logger.LogInformation("Network changed: reconnecting to the signaling server");
         _signalingRetryFast = true;
+        var ct = _signalingCts.Token;
+        _ = Task.Run(() => MeasureNatAsync(ct), ct);
         try { _ws?.Abort(); } catch { /* the loop reconnects */ }
     }
 
@@ -352,6 +442,7 @@ public sealed class WebRtcPeerTransport(
 
     internal List<RTCIceServer> BuildIceServers()
     {
+        if (TestStunOnly is { } only) return [new RTCIceServer { urls = $"stun:{only}" }];
         var stun = string.IsNullOrWhiteSpace(_stunServer)
             ? "stun:stun.l.google.com:19302"
             : $"stun:{_stunServer.Replace("stun:", "", StringComparison.OrdinalIgnoreCase)}";
@@ -378,8 +469,16 @@ public sealed class WebRtcPeerTransport(
             try
             {
                 _signalingRegistered = false;
-                _ws = new ClientWebSocket();
-                await _ws.ConnectAsync(BuildSignalingUri(), ct).ConfigureAwait(false);
+                var ws = new ClientWebSocket();
+                // Notice by itself when the network silently went away, instead of looking online forever.
+                ws.Options.KeepAliveInterval = TimeSpan.FromSeconds(15);
+                ws.Options.KeepAliveTimeout = TimeSpan.FromSeconds(15);
+                _ws = ws;
+                using (var limit = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                {
+                    limit.CancelAfter(TimeSpan.FromSeconds(15));
+                    await ws.ConnectAsync(BuildSignalingUri(), limit.Token).ConfigureAwait(false);
+                }
                 logger.LogInformation("Connected to internet signaling as {PeerId}", _localPeerId);
 
                 using var hbCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -387,7 +486,7 @@ public sealed class WebRtcPeerTransport(
                 {
                     try
                     {
-                        while (!hbCts.IsCancellationRequested && _ws?.State == WebSocketState.Open)
+                        while (!hbCts.IsCancellationRequested && ws.State == WebSocketState.Open)
                         {
                             await Task.Delay(TimeSpan.FromSeconds(20), hbCts.Token).ConfigureAwait(false);
                             await SendSignalAsync(new { type = "HEARTBEAT" }, hbCts.Token).ConfigureAwait(false);
@@ -397,13 +496,13 @@ public sealed class WebRtcPeerTransport(
                 }, hbCts.Token);
 
                 var buffer = new byte[64 * 1024];
-                while (!ct.IsCancellationRequested && _ws.State == WebSocketState.Open)
+                while (!ct.IsCancellationRequested && ws.State == WebSocketState.Open)
                 {
                     using var ms = new MemoryStream();
                     WebSocketReceiveResult res;
                     do
                     {
-                        res = await _ws.ReceiveAsync(buffer, ct).ConfigureAwait(false);
+                        res = await ws.ReceiveAsync(buffer, ct).ConfigureAwait(false);
                         if (res.MessageType == WebSocketMessageType.Close) break;
                         ms.Write(buffer, 0, res.Count);
                         if (ms.Length > 256 * 1024) throw new InvalidDataException("Oversized signaling message.");
@@ -429,13 +528,14 @@ public sealed class WebRtcPeerTransport(
 
                 hbCts.Cancel();
             }
-            catch (OperationCanceledException)
+            // Aborting the connection (network change) and the time limit also raise "cancelled": only stop when really asked to.
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
                 break;
             }
             catch (Exception ex)
             {
-                logger.LogInformation("Signaling connection interrupted ({Message}); retrying in 5s", ex.Message);
+                logger.LogInformation("Signaling connection interrupted ({Message}); connecting again", ex.Message);
             }
 
             _signalingRegistered = false;
@@ -457,8 +557,22 @@ public sealed class WebRtcPeerTransport(
         if (!root.TryGetProperty("type", out var typeProp)) return;
         var msgType = typeProp.GetString();
         var src = root.TryGetProperty("src", out var srcProp) ? srcProp.GetString() ?? string.Empty : string.Empty;
-        var attempt = _attempt;
 
+        if (_outgoing is { } other && other._attempt is { } otherAttempt &&
+            string.Equals(src, otherAttempt.RemotePeerId, StringComparison.OrdinalIgnoreCase))
+        {
+            // Belongs to the connection this PC is making. Presence questions are still answered here.
+            if (msgType == "CANDIDATE" && HandlePresence(root, src)) return;
+            if (msgType == "EXPIRE" && _presenceProbes.TryGetValue(src, out var probe)) probe.Tcs.TrySetResult(false);
+            await other.HandlePeerMessageAsync(root, msgType, src, ct).ConfigureAwait(false);
+            return;
+        }
+        await HandlePeerMessageAsync(root, msgType, src, ct).ConfigureAwait(false);
+    }
+
+    private async Task HandlePeerMessageAsync(JsonElement root, string? msgType, string src, CancellationToken ct)
+    {
+        var attempt = _attempt;
         switch (msgType)
         {
             case "OPEN":
@@ -474,6 +588,11 @@ public sealed class WebRtcPeerTransport(
                 {
                     logger.LogInformation("Received the host's own WebRTC leg from {Src}", src);
                     await HandleCallbackOfferAsync(attempt, op, ct).ConfigureAwait(false);
+                    break;
+                }
+                if (_shared is not null)
+                {
+                    logger.LogInformation("Ignoring a connection request from {Src}: this PC is connecting to it", src);
                     break;
                 }
                 logger.LogInformation("Received connection offer from {Src}", src);
@@ -520,7 +639,8 @@ public sealed class WebRtcPeerTransport(
         string localDisplayName,
         string targetDeviceId,
         SessionPermissions requestedPermissions,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool resume = false)
     {
         // Right after a network switch the PC may still be re-registering: wait briefly instead of failing at once.
         for (int i = 0; i < 40 && !IsSignalingConnected && !cancellationToken.IsCancellationRequested; i++)
@@ -532,8 +652,14 @@ public sealed class WebRtcPeerTransport(
             return Fail(LastSignalingError ?? "This PC is not connected to the internet service yet. Check the internet connection and try again.");
         }
 
+        // The other PC needs to know what kind of network this is (see PathOpener); right after a change it is still being measured.
+        for (int i = 0; i < 25 && (_shared ?? this)._measuringNat && !cancellationToken.IsCancellationRequested; i++)
+        {
+            await Task.Delay(100, cancellationToken).ConfigureAwait(false);
+        }
+
         var targetPeerId = ToPeerId(targetDeviceId);
-        if (string.Equals(targetPeerId, _localPeerId, StringComparison.OrdinalIgnoreCase))
+        if (string.Equals(targetPeerId, LocalPeerId, StringComparison.OrdinalIgnoreCase))
         {
             return Fail("That is this PC's own Device ID.");
         }
@@ -554,6 +680,7 @@ public sealed class WebRtcPeerTransport(
         attempt.LocalIdentity = localIdentity;
         attempt.LocalDisplayName = localDisplayName;
         attempt.Requested = requestedPermissions;
+        attempt.Resume = resume;
 
         try
         {
@@ -581,11 +708,12 @@ public sealed class WebRtcPeerTransport(
                 attempt.DirectChannelOpened = true;
                 logger.LogInformation("Direct P2P channel open");
             };
+            attempt.Opener = CreateOpener(attempt, pc, "client", isOfferer: true, peerOpensFirst: false);
             WirePeerConnection(attempt, pc, "client");
 
             var offer = pc.createOffer();
             await pc.setLocalDescription(offer).ConfigureAwait(false);
-            attempt.OfferSdp = offer.sdp;
+            attempt.OfferSdp = attempt.Opener.PrepareOffer(offer.sdp);
             logger.LogInformation("Sending connection offer to {RemotePeerId} (reverse fallback: {Reverse})", attempt.RemotePeerId, attempt.ReverseListener is not null);
 
             await SendSignalAsync(new
@@ -594,13 +722,15 @@ public sealed class WebRtcPeerTransport(
                 dst = attempt.RemotePeerId,
                 payload = new
                 {
-                    sdp = new { type = "offer", sdp = offer.sdp },
+                    sdp = new { type = "offer", sdp = attempt.OfferSdp },
                     type = "data",
                     connectionId = attempt.ConnId,
                     label = "myremote",
                     serialization = "binary",
                     myremoteReverse = attempt.ReverseListener?.Offer,
-                    myremoteCallback = true
+                    myremoteCallback = true,
+                    myremoteOpens = !TestLegacyPath,
+                    myremoteNat = Nat.ToString()
                 }
             }, cancellationToken).ConfigureAwait(false);
 
@@ -623,13 +753,10 @@ public sealed class WebRtcPeerTransport(
             if (verified is null)
             {
                 logger.LogWarning(
-                    "No verified channel. direct opened={Direct}, srflx={Srflx}, relay={Relay}, reverse offered={Reverse}, TURN={Turn}",
-                    attempt.DirectChannelOpened, attempt.SrflxCandidates, attempt.RelayCandidates, attempt.ReverseListener is not null, HasTurnRelay);
-                var reason = attempt.LastSecurityError ??
-                    "Could not open a network path to the remote PC. Direct P2P was blocked by NAT and neither PC is reachable " +
-                    "from the internet (both behind provider NAT / CGNAT, or no UPnP). Fixes, all free: ask your internet " +
-                    "provider for a public IP (then MyRemote opens the port automatically), use IPv6, use a network with UPnP, " +
-                    "or set up your own relay (see NETWORKING.md). Also check that Windows Firewall allows MyRemote.";
+                    "No verified channel. direct opened={Direct}, srflx={Srflx}, relay={Relay}, reverse offered={Reverse}, TURN={Turn}, this network={LocalNat}, other network={RemoteNat}",
+                    attempt.DirectChannelOpened, attempt.SrflxCandidates, attempt.RelayCandidates, attempt.ReverseListener is not null, HasTurnRelay,
+                    Nat, attempt.RemoteNat);
+                var reason = attempt.LastSecurityError ?? DescribeNoPath(Nat, attempt.RemoteNat);
                 return Abort(attempt, reason);
             }
 
@@ -652,6 +779,31 @@ public sealed class WebRtcPeerTransport(
         }
     }
 
+    /// <summary>Says which side is in the way, as far as both PCs could measure it.</summary>
+    internal static string DescribeNoPath(NatKind local, NatKind remote)
+    {
+        const string fixes = " What helps, free: use another network for this session (Wi-Fi instead of a phone hotspot, or the other way round), ask the " +
+                             "internet provider for a public IP or IPv6, or try connecting the other way round.";
+        string Where(NatKind kind) => (local == kind, remote == kind) switch
+        {
+            (true, true) => "Both networks",
+            (true, false) => "This PC's network",
+            _ => "The other PC's network"
+        };
+
+        if (local == NatKind.Blocked || remote == NatKind.Blocked)
+        {
+            return $"Could not open a path to the remote PC. {Where(NatKind.Blocked)} blocked direct connections (UDP)." + fixes;
+        }
+        if (local == NatKind.Strict || remote == NatKind.Strict)
+        {
+            return $"Could not open a path to the remote PC. {Where(NatKind.Strict)} changed its address for every connection " +
+                   "(strict provider NAT), so the two PCs could not find each other directly." + fixes;
+        }
+        return "Could not open a path to the remote PC: it answered, but direct connections did not get through. " +
+               "Make sure both PCs run the latest MyRemote and that Windows Firewall allows it." + fixes;
+    }
+
     private void AddControllerCandidate(Attempt attempt, FrameChannel channel, DeviceIdentity localIdentity, string displayName, SessionPermissions requested)
     {
         lock (_attemptLock)
@@ -668,7 +820,7 @@ public sealed class WebRtcPeerTransport(
         channel.FrameReceived += (ch, type, payload) => _ = OnControllerFrameAsync(attempt, ch, type, payload, localIdentity, displayName, requested);
         channel.Closed += ch =>
         {
-            if (IsCurrent(attempt) && ReferenceEquals(attempt.Active, ch)) CleanupAttempt(attempt, "Connection closed");
+            if (IsCurrent(attempt) && ReferenceEquals(attempt.Active, ch)) CleanupAttempt(attempt, "Connection lost", lost: true);
         };
     }
 
@@ -725,7 +877,7 @@ public sealed class WebRtcPeerTransport(
                 attempt.VerifiedRemote = host;
                 attempt.RemoteTrust = trustLevel;
                 attempt.ReceivedHostHello = hh;
-                var hello = SessionHandshake.CreateHello(signer, localIdentity.DeviceId, displayName, requested, channel.Binding, hh!);
+                var hello = SessionHandshake.CreateHello(signer, localIdentity.DeviceId, displayName, requested, channel.Binding, hh!) with { Resume = attempt.Resume };
                 await channel.SendAsync(WireMessageType.HelloRequest, JsonSerializer.SerializeToUtf8Bytes(hello), CancellationToken.None).ConfigureAwait(false);
                 logger.LogInformation("Remote PC verified as {DeviceId} over {Kind} ({Trust})", host.DeviceId, channel.Kind, trustLevel);
                 attempt.AnswerTcs.TrySetResult(true); // a verified channel proves the PC answered (its ANSWER may arrive later)
@@ -787,8 +939,11 @@ public sealed class WebRtcPeerTransport(
         var connId = ansPayload.TryGetProperty("connectionId", out var cid) ? cid.GetString() ?? "" : "";
         if (!string.IsNullOrEmpty(connId) && connId != attempt.ConnId) return;
 
-        var sdp = ansSdpStr.GetString();
-        var res = attempt.Pc.setRemoteDescription(new RTCSessionDescriptionInit { type = RTCSdpType.answer, sdp = sdp });
+        if (ansSdpStr.GetString() is not { Length: > 0 and < 64 * 1024 } sdp || attempt.Opener is not { } opener) return;
+        attempt.RemoteNat = ReadNat(ansPayload);
+        var publicCandidates = new List<RTCIceCandidateInit>();
+        opener.OnAnswered();
+        var res = attempt.Pc.setRemoteDescription(new RTCSessionDescriptionInit { type = RTCSdpType.answer, sdp = opener.TakeRemoteSdp(sdp, publicCandidates) });
         logger.LogInformation("Received answer; SetRemoteDescription => {Result}", res);
         if (res != SetDescriptionResultEnum.OK)
         {
@@ -799,6 +954,7 @@ public sealed class WebRtcPeerTransport(
 
         attempt.AnswerSdp = sdp;
         attempt.RemoteDescriptionSet = true;
+        foreach (var c in publicCandidates) opener.OnRemoteCandidate(c);
         DrainPendingCandidates(attempt);
 
         if (ansPayload.TryGetProperty("myremoteReverse", out var rev) && rev.ValueKind == JsonValueKind.Object)
@@ -901,9 +1057,13 @@ public sealed class WebRtcPeerTransport(
                 if (dc.readyState == RTCDataChannelState.open) Activate();
                 else dc.onopen += Activate;
             };
+            var controllerOpensFirst = IsTrue(payload, "myremoteOpens");
+            attempt.RemoteNat = ReadNat(payload);
+            attempt.Opener = CreateOpener(attempt, pc, "host", isOfferer: false, controllerOpensFirst);
             WirePeerConnection(attempt, pc, "host");
 
-            var setRes = pc.setRemoteDescription(new RTCSessionDescriptionInit { type = RTCSdpType.offer, sdp = offerSdp });
+            var publicCandidates = new List<RTCIceCandidateInit>();
+            var setRes = pc.setRemoteDescription(new RTCSessionDescriptionInit { type = RTCSdpType.offer, sdp = attempt.Opener.TakeRemoteSdp(offerSdp, publicCandidates) });
             logger.LogInformation("SetRemoteDescription(Offer) => {Result}", setRes);
             if (setRes != SetDescriptionResultEnum.OK)
             {
@@ -912,6 +1072,7 @@ public sealed class WebRtcPeerTransport(
             }
 
             attempt.RemoteDescriptionSet = true;
+            foreach (var c in publicCandidates) attempt.Opener.OnRemoteCandidate(c);
             DrainPendingCandidates(attempt);
 
             var answer = pc.createAnswer();
@@ -927,23 +1088,26 @@ public sealed class WebRtcPeerTransport(
                     sdp = new { type = "answer", sdp = answer.sdp },
                     type = "data",
                     connectionId = attempt.ConnId,
-                    myremoteReverse = attempt.ReverseListener?.Offer
+                    myremoteReverse = attempt.ReverseListener?.Offer,
+                    myremoteNat = Nat.ToString()
                 }
             }, ct).ConfigureAwait(false);
 
             // Second WebRTC leg offered by THIS side: ICE frequently succeeds only in one direction between two NATs.
-            bool controllerSupportsCallback = payload.TryGetProperty("myremoteCallback", out var cbs) && cbs.ValueKind == JsonValueKind.True &&
-                                              !TestDisableDirectPath;
-            if (controllerSupportsCallback)
+            // With a controller that can follow, further attempts use new ports.
+            if (IsTrue(payload, "myremoteCallback") && !TestDisableDirectPath)
             {
                 _ = Task.Run(async () =>
                 {
                     try
                     {
+                        int legs = controllerOpensFirst && !TestLegacyPath ? MaxCallbackLegs : 1;
                         await Task.Delay(CallbackDelay, attempt.Cts.Token).ConfigureAwait(false);
-                        if (IsCurrent(attempt) && attempt.Active is null && !attempt.DirectChannelOpened)
+                        for (int leg = 1; leg <= legs; leg++)
                         {
-                            await StartHostCallbackLegAsync(attempt, identity).ConfigureAwait(false);
+                            if (!IsCurrent(attempt) || attempt.Active is not null || attempt.DirectChannelOpened || attempt.Callback is { HasPath: true }) return;
+                            await StartHostCallbackLegAsync(attempt, identity, leg, controllerOpensFirst).ConfigureAwait(false);
+                            if (leg < legs) await Task.Delay(CallbackRetryInterval, attempt.Cts.Token).ConfigureAwait(false);
                         }
                     }
                     catch (OperationCanceledException) { /* attempt ended */ }
@@ -1015,7 +1179,7 @@ public sealed class WebRtcPeerTransport(
         channel.FrameReceived += (ch, type, payload) => _ = OnHostFrameAsync(attempt, ch, type, payload, identity);
         channel.Closed += ch =>
         {
-            if (IsCurrent(attempt) && ReferenceEquals(attempt.Active, ch)) CleanupAttempt(attempt, "Connection closed");
+            if (IsCurrent(attempt) && ReferenceEquals(attempt.Active, ch)) CleanupAttempt(attempt, "Connection lost", lost: true);
         };
         if (channel is TlsFrameChannel tls) tls.StartReading();
 
@@ -1079,7 +1243,8 @@ public sealed class WebRtcPeerTransport(
                 DateTimeOffset.UtcNow,
                 hello.Nonce,
                 requester.SecurityCode,
-                trustLevel == PeerTrust.Known);
+                trustLevel == PeerTrust.Known,
+                hello.Resume);
 
             var approvalCts = new CancellationTokenSource(ApprovalTimeout);
             attempt.ApprovalCts = approvalCts;
@@ -1137,13 +1302,20 @@ public sealed class WebRtcPeerTransport(
 
     // ───────────────────────────── Callback leg (host offers) ─────────────────────────────
 
-    private async Task StartHostCallbackLegAsync(Attempt attempt, DeviceIdentity identity)
+    private async Task StartHostCallbackLegAsync(Attempt attempt, DeviceIdentity identity, int number, bool controllerIsAware)
     {
-        attempt.CallbackConnId = $"cb_{Guid.NewGuid():N}";
+        CloseCallbackLeg(attempt); // a retry uses a new socket, so it gets a new public port
         var pc = new RTCPeerConnection(new RTCConfiguration { iceServers = BuildIceServers() });
-        attempt.CallbackPc = pc;
+        var role = $"host-leg{number + 1}";
+        var leg = new CallbackLeg
+        {
+            ConnId = $"cb_{Guid.NewGuid():N}",
+            Pc = pc,
+            Opener = CreateOpener(attempt, pc, role, isOfferer: true, peerOpensFirst: controllerIsAware)
+        };
+        attempt.Callback = leg;
         var dc = await pc.createDataChannel("myremote").ConfigureAwait(false);
-        var channel = new DataChannelFrameChannel(dc, () => SessionHandshake.DtlsBinding(attempt.CallbackOfferSdp, attempt.CallbackAnswerSdp)) { Owner = pc };
+        var channel = new DataChannelFrameChannel(dc, () => SessionHandshake.DtlsBinding(leg.OfferSdp, leg.AnswerSdp)) { Owner = pc };
         dc.onopen += () =>
         {
             if (!IsCurrent(attempt)) return;
@@ -1151,28 +1323,29 @@ public sealed class WebRtcPeerTransport(
             logger.LogInformation("Host-offered WebRTC leg open");
             _ = HostActivateAsync(attempt, channel, identity);
         };
-        WireCallbackPeerConnection(attempt, pc, "host-leg2", canSendCandidates: () => attempt.CallbackOfferSent);
+        WireCallbackPeerConnection(attempt, leg, role, canSendCandidates: () => leg.OfferSent);
 
         var offer = pc.createOffer();
         await pc.setLocalDescription(offer).ConfigureAwait(false);
-        attempt.CallbackOfferSdp = offer.sdp;
-        logger.LogInformation("Starting host-offered WebRTC leg to {Peer}", attempt.RemotePeerId);
+        leg.OfferSdp = leg.Opener.PrepareOffer(offer.sdp);
+        logger.LogInformation("Starting host-offered WebRTC leg {Number} to {Peer}", number, attempt.RemotePeerId);
         await SendSignalAsync(new
         {
             type = "OFFER",
             dst = attempt.RemotePeerId,
             payload = new
             {
-                sdp = new { type = "offer", sdp = offer.sdp },
+                sdp = new { type = "offer", sdp = leg.OfferSdp },
                 type = "data",
-                connectionId = attempt.CallbackConnId,
+                connectionId = leg.ConnId,
                 label = "myremote",
                 serialization = "binary",
-                myremoteCallback = "host"
+                myremoteCallback = "host",
+                myremoteOpens = !TestLegacyPath
             }
         }, CancellationToken.None).ConfigureAwait(false);
-        attempt.CallbackOfferSent = true;
-        while (attempt.CallbackOutgoingBeforeOffer.TryDequeue(out var queued))
+        leg.OfferSent = true;
+        while (leg.OutgoingBeforeOffer.TryDequeue(out var queued))
         {
             await SendSignalAsync(queued, CancellationToken.None).ConfigureAwait(false);
         }
@@ -1181,40 +1354,52 @@ public sealed class WebRtcPeerTransport(
     /// <summary>Controller: the host started its own leg; answer it and treat its channel as one more candidate.</summary>
     private async Task HandleCallbackOfferAsync(Attempt attempt, JsonElement payload, CancellationToken ct)
     {
-        if (attempt.CallbackPc is not null || attempt.Active is not null || attempt.LocalIdentity is null) return;
+        if (attempt.Active is not null || attempt.LocalIdentity is null) return;
         if (!payload.TryGetProperty("sdp", out var sdpObj) || !sdpObj.TryGetProperty("sdp", out var sdpStr) ||
-            sdpStr.GetString() is not { Length: > 0 and < 64 * 1024 } offerSdp)
+            sdpStr.GetString() is not { Length: > 0 and < 64 * 1024 } offerSdp ||
+            !payload.TryGetProperty("connectionId", out var cid) || cid.GetString() is not { Length: > 0 and <= 64 } connId)
         {
             return;
         }
 
-        attempt.CallbackConnId = payload.TryGetProperty("connectionId", out var cid) ? cid.GetString() : null;
-        if (string.IsNullOrEmpty(attempt.CallbackConnId)) return;
+        // A newer leg replaces an older one that found no path (bounded, so a peer cannot make us open sockets forever).
+        if (attempt.Callback is { } old && (TestLegacyPath || old.HasPath || old.ConnId == connId)) return;
+        if (++attempt.CallbackLegsSeen > MaxCallbackLegs) return;
+        CloseCallbackLeg(attempt);
 
         var pc = new RTCPeerConnection(new RTCConfiguration { iceServers = BuildIceServers() });
-        attempt.CallbackPc = pc;
+        var role = $"client-leg{attempt.CallbackLegsSeen + 1}";
+        var leg = new CallbackLeg
+        {
+            ConnId = connId,
+            Pc = pc,
+            OfferSdp = offerSdp,
+            Opener = CreateOpener(attempt, pc, role, isOfferer: false, IsTrue(payload, "myremoteOpens"))
+        };
+        attempt.Callback = leg;
         pc.ondatachannel += dc =>
         {
             if (!IsCurrent(attempt)) return;
             AddControllerCandidate(attempt,
-                new DataChannelFrameChannel(dc, () => SessionHandshake.DtlsBinding(attempt.CallbackOfferSdp, attempt.CallbackAnswerSdp)) { Owner = pc },
+                new DataChannelFrameChannel(dc, () => SessionHandshake.DtlsBinding(leg.OfferSdp, leg.AnswerSdp)) { Owner = pc },
                 attempt.LocalIdentity, attempt.LocalDisplayName, attempt.Requested);
         };
-        WireCallbackPeerConnection(attempt, pc, "client-leg2", canSendCandidates: () => true);
+        WireCallbackPeerConnection(attempt, leg, role, canSendCandidates: () => true);
 
-        var res = pc.setRemoteDescription(new RTCSessionDescriptionInit { type = RTCSdpType.offer, sdp = offerSdp });
+        var publicCandidates = new List<RTCIceCandidateInit>();
+        var res = pc.setRemoteDescription(new RTCSessionDescriptionInit { type = RTCSdpType.offer, sdp = leg.Opener.TakeRemoteSdp(offerSdp, publicCandidates) });
         if (res != SetDescriptionResultEnum.OK)
         {
             logger.LogInformation("Host-offered leg rejected: {Result}", res);
             return;
         }
-        attempt.CallbackOfferSdp = offerSdp;
-        attempt.CallbackRemoteSet = true;
-        while (attempt.CallbackPendingRemote.TryDequeue(out var c)) pc.addIceCandidate(c);
+        leg.RemoteSet = true;
+        foreach (var c in publicCandidates) leg.Opener.OnRemoteCandidate(c);
+        while (leg.PendingRemote.TryDequeue(out var c)) leg.Opener.OnRemoteCandidate(c);
 
         var answer = pc.createAnswer();
         await pc.setLocalDescription(answer).ConfigureAwait(false);
-        attempt.CallbackAnswerSdp = answer.sdp;
+        leg.AnswerSdp = answer.sdp;
         await SendSignalAsync(new
         {
             type = "ANSWER",
@@ -1223,35 +1408,45 @@ public sealed class WebRtcPeerTransport(
             {
                 sdp = new { type = "answer", sdp = answer.sdp },
                 type = "data",
-                connectionId = attempt.CallbackConnId
+                connectionId = leg.ConnId
             }
         }, ct).ConfigureAwait(false);
     }
 
     private void HandleCallbackAnswer(Attempt attempt, JsonElement root, string src)
     {
-        if (attempt.CallbackPc is not { } pc || !string.Equals(src, attempt.RemotePeerId, StringComparison.OrdinalIgnoreCase)) return;
+        if (attempt.Callback is not { RemoteSet: false } leg || !string.Equals(src, attempt.RemotePeerId, StringComparison.OrdinalIgnoreCase)) return;
         if (!root.TryGetProperty("payload", out var ap) ||
-            !ap.TryGetProperty("connectionId", out var cid) || cid.GetString() != attempt.CallbackConnId ||
-            !ap.TryGetProperty("sdp", out var sdpObj) || !sdpObj.TryGetProperty("sdp", out var sdpStr))
+            !ap.TryGetProperty("connectionId", out var cid) || cid.GetString() != leg.ConnId ||
+            !ap.TryGetProperty("sdp", out var sdpObj) || !sdpObj.TryGetProperty("sdp", out var sdpStr) ||
+            sdpStr.GetString() is not { Length: > 0 and < 64 * 1024 } sdp)
         {
             return;
         }
 
-        var sdp = sdpStr.GetString();
-        if (pc.setRemoteDescription(new RTCSessionDescriptionInit { type = RTCSdpType.answer, sdp = sdp }) != SetDescriptionResultEnum.OK) return;
-        attempt.CallbackAnswerSdp = sdp;
-        attempt.CallbackRemoteSet = true;
-        while (attempt.CallbackPendingRemote.TryDequeue(out var c)) pc.addIceCandidate(c);
+        var publicCandidates = new List<RTCIceCandidateInit>();
+        leg.Opener.OnAnswered();
+        if (leg.Pc.setRemoteDescription(new RTCSessionDescriptionInit { type = RTCSdpType.answer, sdp = leg.Opener.TakeRemoteSdp(sdp, publicCandidates) }) != SetDescriptionResultEnum.OK) return;
+        leg.AnswerSdp = sdp;
+        leg.RemoteSet = true;
+        foreach (var c in publicCandidates) leg.Opener.OnRemoteCandidate(c);
+        while (leg.PendingRemote.TryDequeue(out var c)) leg.Opener.OnRemoteCandidate(c);
         logger.LogInformation("Host-offered leg answered");
     }
 
-    private void WireCallbackPeerConnection(Attempt attempt, RTCPeerConnection pc, string role, Func<bool> canSendCandidates)
+    private void WireCallbackPeerConnection(Attempt attempt, CallbackLeg leg, string role, Func<bool> canSendCandidates)
     {
+        var pc = leg.Pc;
+        pc.oniceconnectionstatechange += state =>
+        {
+            if (IsCurrent(attempt) && ReferenceEquals(attempt.Callback, leg)) logger.LogInformation("ICE state ({Role}): {State}", role, state);
+        };
+
         pc.onicecandidate += candidate =>
         {
-            if (candidate is null || !IsCurrent(attempt) || attempt.CallbackConnId is null) return;
+            if (candidate is null || !IsCurrent(attempt)) return;
             var text = candidate.ToString();
+            logger.LogInformation("Local ICE candidate ({Role}): {Candidate}", role, text);
             var msg = new
             {
                 type = "CANDIDATE",
@@ -1260,11 +1455,14 @@ public sealed class WebRtcPeerTransport(
                 {
                     candidate = new { candidate = text, sdpMid = candidate.sdpMid ?? "0", sdpMLineIndex = candidate.sdpMLineIndex },
                     type = "data",
-                    connectionId = attempt.CallbackConnId
+                    connectionId = leg.ConnId
                 }
             };
-            if (canSendCandidates()) _ = SendSignalAsync(msg, CancellationToken.None);
-            else attempt.CallbackOutgoingBeforeOffer.Enqueue(msg);
+            leg.Opener.OnLocalCandidate(text, () =>
+            {
+                if (canSendCandidates()) _ = SendSignalAsync(msg, CancellationToken.None);
+                else leg.OutgoingBeforeOffer.Enqueue(msg);
+            });
         };
 
         pc.onconnectionstatechange += state =>
@@ -1274,7 +1472,7 @@ public sealed class WebRtcPeerTransport(
             if (state is RTCPeerConnectionState.failed or RTCPeerConnectionState.closed &&
                 attempt.Active is DataChannelFrameChannel { Owner: var owner } && ReferenceEquals(owner, pc))
             {
-                CleanupAttempt(attempt, $"WebRTC {state}");
+                CleanupAttempt(attempt, "Connection lost", lost: true);
             }
         };
     }
@@ -1304,8 +1502,13 @@ public sealed class WebRtcPeerTransport(
             };
 
             // PeerJS relays in order; a candidate sent before the OFFER would reach the host before it has a peer connection.
-            if (attempt.IsHost || attempt.OfferSent) _ = SendSignalAsync(msg, CancellationToken.None);
-            else attempt.OutgoingCandidatesBeforeOffer.Enqueue(msg);
+            void Send()
+            {
+                if (attempt.IsHost || attempt.OfferSent) _ = SendSignalAsync(msg, CancellationToken.None);
+                else attempt.OutgoingCandidatesBeforeOffer.Enqueue(msg);
+            }
+            if (attempt.Opener is { } opener) opener.OnLocalCandidate(text, Send);
+            else Send();
         };
 
         pc.oniceconnectionstatechange += state =>
@@ -1321,7 +1524,7 @@ public sealed class WebRtcPeerTransport(
             if (state is RTCPeerConnectionState.failed or RTCPeerConnectionState.closed &&
                 attempt.Active is DataChannelFrameChannel { Owner: var owner } && ReferenceEquals(owner, pc))
             {
-                CleanupAttempt(attempt, $"WebRTC {state}");
+                CleanupAttempt(attempt, "Connection lost", lost: true);
             }
         };
     }
@@ -1345,11 +1548,12 @@ public sealed class WebRtcPeerTransport(
         };
 
         var attempt = _attempt;
-        if (attempt?.CallbackConnId is { } cbId && connId == cbId &&
+        if (attempt?.Callback is { } leg && connId == leg.ConnId &&
             string.Equals(src, attempt.RemotePeerId, StringComparison.OrdinalIgnoreCase))
         {
-            if (attempt.CallbackPc is { } cpc && attempt.CallbackRemoteSet) cpc.addIceCandidate(init);
-            else if (attempt.CallbackPendingRemote.Count < MaxPendingCandidates) attempt.CallbackPendingRemote.Enqueue(init);
+            logger.LogInformation("Remote ICE candidate (host-offered leg): {Candidate}", text);
+            if (leg.RemoteSet) leg.Opener.OnRemoteCandidate(init);
+            else if (leg.PendingRemote.Count < MaxPendingCandidates) leg.PendingRemote.Enqueue(init);
             return;
         }
 
@@ -1360,7 +1564,7 @@ public sealed class WebRtcPeerTransport(
         if (forCurrent && attempt!.RemoteDescriptionSet)
         {
             logger.LogInformation("Remote ICE candidate: {Candidate}", text);
-            attempt.Pc!.addIceCandidate(init);
+            attempt.Opener?.OnRemoteCandidate(init);
         }
         else if (attempt?.Pc is null || forCurrent)
         {
@@ -1374,8 +1578,7 @@ public sealed class WebRtcPeerTransport(
 
     private void DrainPendingCandidates(Attempt attempt)
     {
-        var pc = attempt.Pc;
-        if (pc is null) return;
+        if (attempt.Pc is null || attempt.Opener is not { } opener) return;
         int count = _pendingRemoteCandidates.Count;
         for (int i = 0; i < count && _pendingRemoteCandidates.TryDequeue(out var c); i++)
         {
@@ -1384,7 +1587,7 @@ public sealed class WebRtcPeerTransport(
             if (matches)
             {
                 logger.LogInformation("Applying queued remote ICE candidate: {Candidate}", c.Init.candidate);
-                pc.addIceCandidate(c.Init);
+                opener.OnRemoteCandidate(c.Init);
             }
         }
     }
@@ -1419,20 +1622,36 @@ public sealed class WebRtcPeerTransport(
 
     public async Task DisconnectAsync(string reason = "Disconnected by user")
     {
-        var attempt = _attempt;
-        if (attempt is null) return;
-        try
+        // End first, say goodbye second: "End" must work at once, also when the link is dead.
+        if (_attempt is not { } attempt || !DetachAttempt(attempt)) return;
+        FinishAttempt(attempt, reason, lost: false);
+        if (attempt.Active is { IsOpen: true } channel)
         {
-            await SendRawAsync(WireMessageType.Disconnect, Encoding.UTF8.GetBytes(reason)).ConfigureAwait(false);
+            // Closing the channel right away would throw the message away, and the other PC would take it for a lost connection.
+            await Task.WhenAny(SafeSendAsync(channel, WireMessageType.Disconnect, Encoding.UTF8.GetBytes(reason), CancellationToken.None), Task.Delay(500)).ConfigureAwait(false);
+            for (int i = 0; i < 30 && channel.IsOpen && channel.BufferedBytes > 0; i++) await Task.Delay(25).ConfigureAwait(false);
+            await Task.Delay(250).ConfigureAwait(false);
         }
-        catch { /* ignore */ }
-        CleanupAttempt(attempt, reason);
+        DisposeAttemptResources(attempt);
     }
+
+    public void Drop(string reason)
+    {
+        if (_attempt is { } attempt) CleanupAttempt(attempt, reason, lost: true);
+    }
+
+    public bool ConnectionLost { get; private set; }
 
     // ISessionFrameSink
     ISessionManager ISessionFrameSink.Sessions => sessionManager;
     ISecurityService ISessionFrameSink.Security => securityService;
     void ISessionFrameSink.RaiseScreenFrame(byte[] p) => ScreenFrameReceived?.Invoke(this, p);
+    void ISessionFrameSink.RaiseScreenTiles(byte[] p) => ScreenTilesReceived?.Invoke(this, p);
+    void ISessionFrameSink.RaiseCursorShape(byte shape) => CursorShapeReceived?.Invoke(this, shape);
+    void ISessionFrameSink.RaisePeerFeatures(PeerFeature f) => PeerFeaturesReceived?.Invoke(this, f);
+    void ISessionFrameSink.RaiseCopiedFiles(CopiedFilesPayload c) => CopiedFilesReceived?.Invoke(this, c);
+    void ISessionFrameSink.RaiseCopiedFilesRequest(bool start) => CopiedFilesRequested?.Invoke(this, start);
+    void ISessionFrameSink.RaiseFilesReady(FileDecisionPayload r) => FilesReadyReceived?.Invoke(this, r);
     void ISessionFrameSink.RaiseMonitorList(byte[] p) => MonitorListPayloadReceived?.Invoke(this, p);
     void ISessionFrameSink.RaiseInput(byte[] p) => InputCommandPayloadReceived?.Invoke(this, p);
     void ISessionFrameSink.RaiseSelectMonitor(int i) => SelectMonitorRequested?.Invoke(this, i);
@@ -1488,21 +1707,32 @@ public sealed class WebRtcPeerTransport(
     }
 
     /// <summary>Ends an attempt/session. No-op for stale attempts, so old callbacks can never end a newer session.</summary>
-    private void CleanupAttempt(Attempt attempt, string reason)
+    private void CleanupAttempt(Attempt attempt, string reason, bool lost = false)
+    {
+        if (!DetachAttempt(attempt)) return;
+        DisposeAttemptResources(attempt);
+        FinishAttempt(attempt, reason, lost);
+    }
+
+    private bool DetachAttempt(Attempt attempt)
     {
         lock (_attemptLock)
         {
-            if (!IsCurrent(attempt)) return;
+            if (!IsCurrent(attempt)) return false;
             _attempt = null;
+            return true;
         }
+    }
 
-        DisposeAttemptResources(attempt);
+    private void FinishAttempt(Attempt attempt, string reason, bool lost)
+    {
         attempt.AnswerTcs.TrySetResult(false);
         attempt.HostVerifiedTcs.TrySetResult(null);
         attempt.ApprovalTcs.TrySetResult(Fail(reason));
 
         if (sessionManager.CurrentSession is not null || sessionManager.State != ConnectionState.Idle)
         {
+            ConnectionLost = lost;
             sessionManager.EndSession(reason);
             SessionDisconnected?.Invoke(this, reason);
         }
@@ -1521,14 +1751,14 @@ public sealed class WebRtcPeerTransport(
         }
         foreach (var ch in channels) ch.Dispose();
         ClosePeerConnection(attempt);
-        CloseCallbackPeerConnection(attempt);
+        CloseCallbackLeg(attempt);
         _ = DisposeReverseListenerAsync(attempt);
     }
 
-    private static void CloseCallbackPeerConnection(Attempt attempt)
+    private static void CloseCallbackLeg(Attempt attempt)
     {
-        var pc = attempt.CallbackPc;
-        attempt.CallbackPc = null;
+        var pc = attempt.Callback?.Pc;
+        attempt.Callback = null;
         try { pc?.close(); } catch { /* ignore */ }
     }
 
@@ -1537,7 +1767,7 @@ public sealed class WebRtcPeerTransport(
     {
         var owner = (winner as DataChannelFrameChannel)?.Owner;
         if (!ReferenceEquals(owner, attempt.Pc)) ClosePeerConnection(attempt);
-        if (!ReferenceEquals(owner, attempt.CallbackPc)) CloseCallbackPeerConnection(attempt);
+        if (!ReferenceEquals(owner, attempt.Callback?.Pc)) CloseCallbackLeg(attempt);
     }
 
     private static void ClosePeerConnection(Attempt attempt)
@@ -1556,6 +1786,11 @@ public sealed class WebRtcPeerTransport(
 
     private async Task SendSignalAsync(object obj, CancellationToken ct)
     {
+        if (_shared is { } owner)
+        {
+            await owner.SendSignalAsync(obj, ct).ConfigureAwait(false);
+            return;
+        }
         var ws = _ws;
         if (ws is null || ws.State != WebSocketState.Open) return;
 

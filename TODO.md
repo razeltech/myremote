@@ -44,27 +44,44 @@ Legend: [x] done & tested · [~] done, needs real-hardware check · [ ] open
 - [x] E1 Remote mouse pointer drawn into the screen image (verified on a real capture)
 - [x] E2 Keyboard scancodes + extended-key flag (arrows, Home/End, Delete, right Ctrl/Alt)
 
-## Test checklist for 1.0.0 (two PCs, same exe on both)
-- [ ] Same Wi-Fi: discovered card → request window → Accept; screen, mouse, keyboard shortcuts, chat both ways,
-      clipboard, file, voice both ways, Ctrl+Alt+F12
-- [ ] Session panel: turn Control off and on; helper asks for clipboard → Allow / Deny reaches the helper
-- [ ] Helper clicks inside MyRemote on the client → blocked; helper drags its title bar / minimizes it → works
-- [ ] Recent card shows Online / Offline; clicking an offline card → message, no freeze
-- [ ] Different Wi-Fi networks, both directions; if it fails keep both logs (Logs page → Copy)
-- [ ] Hotspot ↔ Wi-Fi (works if at least one side is reachable; both on mobile data needs a relay)
+## Test checklist for 1.1.0 (two PCs, 1.1.0 on both)
+Connections
+- [ ] Change the network while MyRemote runs (Wi-Fi → hotspot → Wi-Fi): the status goes back to online by itself
+- [ ] Hotspot ↔ Wi-Fi, in both directions. If it fails, keep both logs (Logs page → Copy)
+- [ ] Turn Wi-Fi off and on during a session, on either PC → "Reconnecting…", then it continues, no new Accept
+- [ ] While waiting, press **End session** on the helped PC → the helper gets "The session was ended on the remote PC"
+- [ ] End a session normally from each side → the other side sees why, and nothing reconnects
+- [ ] 1.1.0 with 1.0.0 on the other PC still connects, in both directions
+
+Both directions (three PCs)
+- [ ] Connect to PC B, then let PC C connect to this PC: both work; C does not see the window with B's screen
+- [ ] End one of the two: the other one continues
+
+Working
+- [x] Same Wi-Fi: request → Accept, screen, ask for clipboard and files, copy files from the remote PC (2026-12-16)
+- [ ] Typing, dragging and scrolling feel direct; letting go of the mouse outside the picture ends the drag
+- [ ] Copy files here, Ctrl+V on the remote PC → question there → files appear
+- [ ] Decline, and "Allow for this session" (no second question in the same direction)
+- [ ] Turn Control off, lose the connection → Control is still off afterwards
+- [ ] PC with two screens: the picker is there from the start, and the second screen stays selected after a reconnect
+- [ ] Voice both ways, chat, Ctrl+Alt+F12
 
 ## Field tests during development (summary)
 - Same Wi-Fi: identity, consent, viewer, discovery, firewall prompt, wallpaper cards, chat, two-way voice — fixed and verified.
 - Different networks: connection worked in one direction only → both PCs now try to reach each other;
   false "same network" detection and the freeze while connecting were fixed.
-- Remaining limit: both PCs behind carrier-grade NAT need a relay (see NETWORKING.md).
+- 2026-12-16: hotspot → Wi-Fi failed; the hotspot uses another port for every connection, always within one block of 64.
+  1.1.0 opens those ports on the other side (works in the simulation, still to be tested for real).
+- Remaining limit: two PCs that are both behind such networks need a relay (see NETWORKING.md).
 
 ## Pending (priority order) — UI redesign comes last
 ### P1 · Must work before giving it to clients
-- [ ] Reconnect automatically after a short network drop (now the session just ends after 30 s)
+- [~] Reconnect automatically after a lost connection (1.1.0; needs a check on two real PCs)
 - [x] Keyboard: Alt+Tab / Win key / Ctrl+Esc go to the remote PC
 - [ ] Type any language (Unicode input)
-- [ ] Clipboard: copy/paste files and images (now text only)
+- [x] Clipboard: copy/paste files and folders (1.1.0)
+- [ ] Clipboard: copy/paste images
+- [ ] Scroll detection: move the picture instead of sending it again
 - [ ] File manager: browse the remote PC's folders, download as well as upload
 - [ ] Multi-monitor: "all screens" view
 ### P2 · Support-grade
@@ -81,4 +98,4 @@ Legend: [x] done & tested · [~] done, needs real-hardware check · [ ] open
 
 ## Later
 - Encrypt signaling messages end-to-end for known devices
-- DXGI capture + H.264, reconnect, Windows service for UAC/lock screen, code signing
+- DXGI capture + H.264, Windows service for UAC/lock screen, code signing

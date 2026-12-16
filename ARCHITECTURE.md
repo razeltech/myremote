@@ -8,5 +8,5 @@
 - `MyRemote.Input` — Win32 `SendInput` mouse/keyboard injector gated by `ISessionManager` permissions and `ISecurityService` token validation.
 - `MyRemote.Network` — Length-prefixed `WireFraming` (16 MB cap), `TlsCertificateHelper` (ephemeral ECDSA P-256 `SslStream`), `LanDiscoveryService` (UDP broadcast), `RemotePeerTransport`, and `InternetDiagnosticsService` (RFC 5389 STUN).
 - `MyRemote.FileTransfer` — Permission-gated chunked file transfer with path-traversal sanitization and SHA-256 verification.
-- `MyRemote.Desktop` — WPF workbench UI (`MainWindow`, `IncomingRequestWindow`, `SessionViewerWindow`, `RemoteSessionCoordinator`, Light/Dark themes).
+- `MyRemote.Desktop` — WPF workbench UI (`MainWindow`, `HostSessionWindow`, `SessionViewerWindow`, `RemoteSessionCoordinator`, Light/Dark themes).
 - `MyRemote.Tests` — xUnit unit, loopback TLS integration, capture, file transfer, and security tests.

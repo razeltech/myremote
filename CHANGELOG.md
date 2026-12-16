@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.1.2] - 2026-12-16 — In-app self-update, versioned executable, and title bar version
+Works with `1.0.0`, `1.1.0`, and `1.1.1` on the other PC.
+
+### Updates & Packaging
+- **One-click verified in-app self-update:** Clicking **Update now** on the update banner downloads the newer release executable with live progress, verifies its PE header and SHA-256 checksum against GitHub Releases, swaps the portable executable safely after exit, and relaunches automatically (preserving all settings, Device ID, and known devices).
+- **Versioned executable & window title:** Published binaries are named `MyRemote-<version>.exe` (with `.pdb` debug symbols omitted from `release/`), and the main window title displays `MyRemote <version>`.
+- **Installer script update:** `installer/Install-MyRemote.ps1` now locates any `MyRemote*.exe` in `release/`.
+
 ## [1.1.1] - 2026-12-16 — Floating host bar, chat toast, update check, and permission request fix
 Works with `1.0.0` and `1.1.0` on the other PC.
 

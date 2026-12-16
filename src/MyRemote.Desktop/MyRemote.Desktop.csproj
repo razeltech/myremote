@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
   <ItemGroup>
     <ProjectReference Include="..\MyRemote.Core\MyRemote.Core.csproj" />
@@ -24,7 +24,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <UseWPF>true</UseWPF>
     <UseWindowsForms>true</UseWindowsForms>
-    <Version>1.1.1</Version>
+    <Version>1.1.2</Version>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <AssemblyTitle>MyRemote</AssemblyTitle>
     <Product>MyRemote</Product>
@@ -38,5 +38,12 @@
     <Resource Include="Assets\myremote.ico" />
     <Using Remove="System.Windows.Forms" />
   </ItemGroup>
+
+  <Target Name="RenamePublishedExe" AfterTargets="Publish" Condition="'$(PublishSingleFile)' == 'true'">
+    <Move SourceFiles="$(PublishDir)$(AssemblyName).exe"
+          DestinationFiles="$(PublishDir)$(AssemblyName)-$(Version).exe"
+          Condition="Exists('$(PublishDir)$(AssemblyName).exe')"
+          OverwriteReadOnlyFiles="true" />
+  </Target>
 
 </Project>

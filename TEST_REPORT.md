@@ -2,6 +2,7 @@
 
 ## Automated Test Suite (`MyRemote.Tests`)
 - **Command:** `dotnet test tests/MyRemote.Tests/MyRemote.Tests.csproj`
+- **Result for 1.1.2 (2026-12-16, Release):** 170 passed, 0 failed, 0 skipped.
 - **Result for 1.1.1 (2026-12-16, Release):** 169 passed, 0 failed, 0 skipped.
 - **Result for 1.1.0 (2026-12-16, Release):** 164 passed, 0 failed, 0 skipped, twice in a row.
 

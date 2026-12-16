@@ -35,14 +35,22 @@ public class Release111Tests
           "prerelease": false,
           "html_url": "https://github.com/razeltech/myremote/releases/tag/v1.2.0",
           "assets": [
-            { "name": "MyRemote.exe", "browser_download_url": "https://github.com/razeltech/myremote/releases/download/v1.2.0/MyRemote.exe" }
+            {
+              "name": "MyRemote-1.2.0.exe",
+              "size": 82500000,
+              "digest": "sha256:0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF",
+              "browser_download_url": "https://github.com/razeltech/myremote/releases/download/v1.2.0/MyRemote-1.2.0.exe"
+            }
           ]
         }
         """);
         var info = UpdateCheckService.ParseLatestReleaseJson(valid.RootElement, "1.1.1");
         Assert.NotNull(info);
         Assert.Equal("1.2.0", info!.Version);
-        Assert.Equal("https://github.com/razeltech/myremote/releases/download/v1.2.0/MyRemote.exe", info.DownloadUrl);
+        Assert.Equal("MyRemote-1.2.0.exe", info.AssetName);
+        Assert.Equal(82500000, info.AssetSize);
+        Assert.Equal("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", info.ExpectedSha256);
+        Assert.Equal("https://github.com/razeltech/myremote/releases/download/v1.2.0/MyRemote-1.2.0.exe", info.DownloadUrl);
 
         using var untrusted = JsonDocument.Parse("""
         {
@@ -58,6 +66,46 @@ public class Release111Tests
         var safeFallback = UpdateCheckService.ParseLatestReleaseJson(untrusted.RootElement, "1.1.1");
         Assert.NotNull(safeFallback);
         Assert.Equal("https://github.com/razeltech/myremote/releases/latest", safeFallback!.DownloadUrl);
+    }
+
+    [Fact]
+    public void UpdateCheckService_SanitizeVerifyAndResolveTarget_EnforceIntegrityAndSafety()
+    {
+        Assert.Equal("MyRemote-1.1.2.exe", UpdateCheckService.SanitizeExeFileName("../../evil\\MyRemote-1.1.2.exe", "1.1.2"));
+        Assert.Equal("MyRemote-1.1.2.exe", UpdateCheckService.SanitizeExeFileName("bad name!.exe", "1.1.2"));
+
+        var devTarget = UpdateCheckService.ResolveTarget(@"C:\Program Files\dotnet\dotnet.exe", "MyRemote-1.1.2.exe");
+        Assert.False(devTarget.CanSwapInPlace);
+
+        var portableTarget = UpdateCheckService.ResolveTarget(@"D:\Tools\MyRemote-1.1.1.exe", "MyRemote-1.1.2.exe");
+        Assert.True(portableTarget.CanSwapInPlace);
+        Assert.Equal(@"D:\Tools\MyRemote-1.1.2.exe", portableTarget.TargetPath);
+        Assert.Equal(@"D:\Tools\MyRemote-1.1.1.exe", portableTarget.OldExeToDelete);
+
+        var sameNameTarget = UpdateCheckService.ResolveTarget(@"D:\Tools\MyRemote-1.1.2.exe", "MyRemote-1.1.2.exe");
+        Assert.True(sameNameTarget.CanSwapInPlace);
+        Assert.Null(sameNameTarget.OldExeToDelete);
+
+        var tempFile = Path.Combine(Path.GetTempPath(), $"myremote-verify-{Guid.NewGuid():N}.exe");
+        try
+        {
+            var payload = new byte[2048];
+            payload[0] = (byte)'M';
+            payload[1] = (byte)'Z';
+            File.WriteAllBytes(tempFile, payload);
+            var hash = System.Security.Cryptography.SHA256.HashData(payload);
+
+            Assert.True(UpdateCheckService.VerifyDownloadedBinary(tempFile, hash, Convert.ToHexString(hash)));
+            Assert.False(UpdateCheckService.VerifyDownloadedBinary(tempFile, hash, new string('0', 64)));
+
+            payload[0] = (byte)'X';
+            File.WriteAllBytes(tempFile, payload);
+            Assert.False(UpdateCheckService.VerifyDownloadedBinary(tempFile, System.Security.Cryptography.SHA256.HashData(payload), null));
+        }
+        finally
+        {
+            try { File.Delete(tempFile); } catch { }
+        }
     }
 
     [Fact]

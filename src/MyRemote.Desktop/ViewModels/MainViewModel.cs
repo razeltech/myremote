@@ -207,21 +207,19 @@ public sealed class MainViewModel : ObservableObject
         ClearLogsCommand = new RelayCommand(() => LogEntries.Clear());
         SendHostChatCommand = new AsyncRelayCommand(SendHostChatAsync, () => !string.IsNullOrWhiteSpace(HostChatInput));
         AllowFirewallCommand = new AsyncRelayCommand(AllowFirewallAsync);
-        DownloadUpdateCommand = new RelayCommand(() =>
-        {
-            if (!string.IsNullOrEmpty(_updateDownloadUrl)) UpdateCheckService.OpenTrustedUrl(_updateDownloadUrl);
-        });
+        DownloadUpdateCommand = new AsyncRelayCommand(ApplyUpdateAsync, () => !IsDownloadingUpdate);
         OpenUpdateReleaseCommand = new RelayCommand(() =>
         {
             if (!string.IsNullOrEmpty(_updateReleaseUrl)) UpdateCheckService.OpenTrustedUrl(_updateReleaseUrl);
         });
-        DismissUpdateCommand = new RelayCommand(() => IsUpdateAvailable = false);
+        DismissUpdateCommand = new RelayCommand(() => IsUpdateAvailable = false, () => !IsDownloadingUpdate);
         CheckUpdatesCommand = new AsyncRelayCommand(() => CheckForUpdatesAsync(userInitiated: true));
     }
 
     public string LogDirectory { get; }
     public string AppVersion { get; } =
         typeof(MainViewModel).Assembly.GetName().Version is { } v ? $"{v.Major}.{v.Minor}.{v.Build}" : "dev";
+    public string WindowTitle => $"MyRemote {AppVersion}";
 
     public ObservableCollection<DiscoveredPeer> DiscoveredPeers { get; } = [];
     public ObservableCollection<SessionHistoryEntry> RecentSessions { get; } = [];
@@ -347,15 +345,31 @@ public sealed class MainViewModel : ObservableObject
     public ICommand CheckUpdatesCommand { get; }
 
     private bool _isUpdateAvailable;
+    private bool _isDownloadingUpdate;
     private string _updateBannerTitle = string.Empty;
     private string _updateBannerSubtitle = string.Empty;
+    private string _updateButtonLabel = "Update now";
     private string _updateCheckStatus = string.Empty;
-    private string _updateDownloadUrl = string.Empty;
+    private ReleaseUpdateInfo? _pendingUpdate;
     private string _updateReleaseUrl = string.Empty;
 
     public bool IsUpdateAvailable { get => _isUpdateAvailable; private set => SetProperty(ref _isUpdateAvailable, value); }
+    public bool IsDownloadingUpdate
+    {
+        get => _isDownloadingUpdate;
+        private set
+        {
+            if (SetProperty(ref _isDownloadingUpdate, value))
+            {
+                OnPropertyChanged(nameof(CanDismissUpdate));
+                CommandManager.InvalidateRequerySuggested();
+            }
+        }
+    }
+    public bool CanDismissUpdate => !IsDownloadingUpdate;
     public string UpdateBannerTitle { get => _updateBannerTitle; private set => SetProperty(ref _updateBannerTitle, value); }
     public string UpdateBannerSubtitle { get => _updateBannerSubtitle; private set => SetProperty(ref _updateBannerSubtitle, value); }
+    public string UpdateButtonLabel { get => _updateButtonLabel; private set => SetProperty(ref _updateButtonLabel, value); }
     public string UpdateCheckStatus { get => _updateCheckStatus; private set => SetProperty(ref _updateCheckStatus, value); }
 
     /// <summary>True when Windows Firewall stops other PCs on the local network from connecting to this PC.</summary>
@@ -396,12 +410,64 @@ public sealed class MainViewModel : ObservableObject
             if (userInitiated) UpdateCheckStatus = $"You are on the latest version ({AppVersion}), or GitHub could not be reached.";
             return;
         }
-        _updateDownloadUrl = info.DownloadUrl;
+        _pendingUpdate = info;
         _updateReleaseUrl = info.ReleaseUrl;
         UpdateBannerTitle = $"MyRemote {info.Version} is available";
-        UpdateBannerSubtitle = $"You are running {AppVersion}. Download the new portable MyRemote.exe from GitHub.";
+        UpdateBannerSubtitle = $"You are running {AppVersion}. Click Update now to download {info.AssetName}, verify SHA-256, and restart.";
+        UpdateButtonLabel = "Update now";
         UpdateCheckStatus = $"Update available: {info.Version}";
         IsUpdateAvailable = true;
+    }
+
+    private async Task ApplyUpdateAsync()
+    {
+        if (_pendingUpdate is not { } info || IsDownloadingUpdate) return;
+        if (IsHostSessionActive || _coordinator.OutgoingSessions.CurrentSession is not null)
+        {
+            MrDialog.Show("Session active", "Please end your active remote session before updating MyRemote.", DialogKind.Info);
+            return;
+        }
+
+        IsDownloadingUpdate = true;
+        UpdateButtonLabel = "Downloading…";
+        var originalSubtitle = UpdateBannerSubtitle;
+        try
+        {
+            var progress = new Progress<double>(pct =>
+            {
+                int p = (int)Math.Round(pct * 100);
+                UpdateButtonLabel = p >= 100 ? "Verifying…" : $"Downloading {p}%";
+                UpdateBannerSubtitle = $"Downloading {info.AssetName} ({p}%) and verifying SHA-256…";
+            });
+
+            var stagedPath = await UpdateCheckService.DownloadAndVerifyAsync(info, progress);
+            var target = UpdateCheckService.ResolveTarget(Environment.ProcessPath, info.AssetName);
+            if (!target.CanSwapInPlace)
+            {
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe", $"/select,\"{stagedPath}\"") { UseShellExecute = true });
+                UpdateBannerSubtitle = $"Verified download saved to {stagedPath}.";
+                UpdateButtonLabel = "Update now";
+                IsDownloadingUpdate = false;
+                return;
+            }
+
+            UpdateButtonLabel = "Restarting…";
+            if (UpdateCheckService.LaunchSwapAndRestart(stagedPath, target, Environment.ProcessId))
+            {
+                (Application.Current as App)?.ExitApplication();
+                return;
+            }
+
+            UpdateCheckService.OpenTrustedUrl(info.DownloadUrl);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "In-app update failed");
+            UpdateBannerSubtitle = originalSubtitle;
+            UpdateButtonLabel = "Update now";
+            IsDownloadingUpdate = false;
+            MrDialog.Error("Update failed", "Could not download or verify the update. You can open Release notes to download manually.", ex.Message);
+        }
     }
 
     public Task ConnectToDiscoveredPeerAsync(DiscoveredPeer peer) => ConnectByIdAsync(peer.DeviceId);

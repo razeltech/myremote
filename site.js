@@ -38,11 +38,32 @@ const REPO = "razeltech/myremote";
 const CACHE = "myremote-releases", CACHE_MINUTES = 10;
 const FALLBACK_RELEASES = [
   {
+    version: "1.1.2",
+    preview: false,
+    date: "2026-12-16T16:10:00Z",
+    notes: "https://github.com/razeltech/myremote/releases/tag/v1.1.2",
+    file: "https://github.com/razeltech/myremote/releases/download/v1.1.2/MyRemote-1.1.2.exe",
+    assetName: "MyRemote-1.1.2.exe",
+    size: 82536671,
+    sha256: "61670291ea37c6291dab819f7d73ae89920cc972201cc049ed121287659b0060"
+  },
+  {
+    version: "1.1.1",
+    preview: false,
+    date: "2026-12-16T15:50:19Z",
+    notes: "https://github.com/razeltech/myremote/releases/tag/v1.1.1",
+    file: "https://github.com/razeltech/myremote/releases/download/v1.1.1/MyRemote.exe",
+    assetName: "MyRemote.exe",
+    size: 82532252,
+    sha256: "c80a105164b0879590ce6de90efdae05932b2570794049c77f15f11e8e1191b4"
+  },
+  {
     version: "1.1.0",
     preview: false,
     date: "2026-12-16T05:56:52Z",
     notes: "https://github.com/razeltech/myremote/releases/tag/v1.1.0",
     file: "https://github.com/razeltech/myremote/releases/download/v1.1.0/MyRemote.exe",
+    assetName: "MyRemote.exe",
     size: 82523504,
     sha256: "4f180b63f9f5a47f37ca98a1892e746364fd358977f064204e9ffbd27d806f63"
   },
@@ -52,6 +73,7 @@ const FALLBACK_RELEASES = [
     date: "2026-11-30T11:42:45Z",
     notes: "https://github.com/razeltech/myremote/releases/tag/v1.0.0",
     file: "https://github.com/razeltech/myremote/releases/download/v1.0.0/MyRemote.exe",
+    assetName: "MyRemote.exe",
     size: 82339314,
     sha256: "8f7b1662a5d9539725536aae7ac138c60f72b26e96f820dda66dc84f726c2fef"
   }
@@ -74,6 +96,7 @@ async function loadReleases() {
         date: r.published_at,
         notes: r.html_url,
         file: exe?.browser_download_url,
+        assetName: exe?.name,
         size: exe?.size,
         sha256: exe?.digest?.replace("sha256:", "")
       };
@@ -119,6 +142,11 @@ function showReleases(list) {
 
   for (const a of $$("[data-latest-link]")) a.href = latest.file;
   for (const s of $$("[data-latest-version]")) s.textContent = latest.version;
+  const exeName = latest.assetName || `MyRemote-${latest.version}.exe`;
+  const bigBtn = $("[data-latest-btn]");
+  if (bigBtn) bigBtn.textContent = `Download ${exeName}`;
+  const sumCmd = $("[data-sum-cmd]");
+  if (sumCmd) sumCmd.textContent = `Get-FileHash .\\${exeName}`;
   $("[data-latest-line]").textContent = `Version ${latest.version}, ${day(latest.date)}`;
   $("[data-latest-big]").textContent = `Version ${latest.version}`;
   $("[data-latest-meta]").textContent = `Latest version, from ${day(latest.date)}. One file, ${megabytes(latest.size)}, for Windows 10 and 11 (64-bit). Nothing to install.`;
